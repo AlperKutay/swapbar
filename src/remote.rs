@@ -24,11 +24,12 @@ fn notice() -> String {
     NOTICE.join(" ")
 }
 
-/// How many times the notice is on a screen. A long line wraps, so runs of whitespace
-/// count as one space.
+/// How many times the notice is on a screen. A long line wraps: Claude Code breaks it
+/// between words and indents the rest, and a console read row by row breaks it wherever
+/// the width runs out. So the comparison leaves all whitespace out.
 pub fn notices(screen: &str) -> usize {
-    let flat = screen.split_whitespace().collect::<Vec<_>>().join(" ");
-    flat.matches(&notice()).count()
+    let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+    squeeze(screen).matches(&squeeze(&notice())).count()
 }
 
 /// The input box on a Claude Code screen.
@@ -470,6 +471,13 @@ mod tests {
         let wrapped =
             notice_line().replace(NOTICE[1], &NOTICE[1].replace("on this", "on\n     this"));
         assert_eq!(notices(&screen(&wrapped, "")), 1);
+    }
+
+    #[test]
+    fn a_notice_the_terminal_broke_inside_a_word_is_still_found() {
+        // a console read row by row breaks a long line wherever its width runs out
+        let broken = notice_line().replace(NOTICE[1], &NOTICE[1].replace("machine", "mach\nine"));
+        assert_eq!(notices(&screen(&broken, "")), 1);
     }
 
     #[test]
