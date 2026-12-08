@@ -18,11 +18,14 @@ mod i18n;
 mod notify;
 mod onboarding;
 mod pricing;
+mod remote;
 mod settings;
 mod settings_ui;
 mod setup;
 #[cfg_attr(target_os = "windows", path = "win/statusbar.rs")]
 mod statusbar;
+#[cfg(target_os = "macos")]
+mod terminal_app;
 #[cfg_attr(target_os = "windows", path = "win/theme.rs")]
 mod theme;
 mod ui;
@@ -181,6 +184,10 @@ fn main() {
                 );
             }
         }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some(remote::PASS_ARG) {
+        remote::run_pass(std::env::args().skip(2).collect());
         return;
     }
     #[cfg(target_os = "windows")]
@@ -384,20 +391,27 @@ pub fn reload_accounts(cx: &mut App, auto_switch: bool) {
         return;
     }
     let auto_switch = auto_switch && s.prefs.auto_switch && s.switching.is_none();
+    // which account cswap would pick isn't known yet, so this is taken for any of them
+    let reconnect = auto_switch && s.prefs.rc_reconnect;
     state.update(cx, |s, cx| {
         s.accounts_loading = true;
         cx.notify();
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let (switched, result) = cx
+        let (seen, switched, result) = cx
             .background_executor()
             .spawn(async move {
+                let seen = if reconnect {
+                    remote::baseline_round()
+                } else {
+                    Vec::new()
+                };
                 let switched = if auto_switch {
                     cswap::auto_tick()
                 } else {
                     Ok(None)
                 };
-                (switched, cswap::list())
+                (seen, switched, cswap::list())
             })
             .await;
         let switched = switched.unwrap_or_else(|e| {
@@ -420,6 +434,10 @@ pub fn reload_accounts(cx: &mut App, auto_switch: bool) {
             if let Some(to) = switched {
                 debug_log(format_args!("auto-switched to {}", to.number));
                 notify_switched(cx, to.number, true);
+                let prefs = &cx.global::<Globals>().state.read(cx).prefs;
+                if prefs.rc_reconnect_for(to.number) {
+                    remote::watch(cx, to.number, seen);
+                }
             }
             notify_quota_changes(cx);
             offer_setup_once(cx);
@@ -884,14 +902,22 @@ pub fn switch_account(cx: &mut App, number: u32) {
     if state.read(cx).switching.is_some() {
         return;
     }
+    let reconnect = state.read(cx).prefs.rc_reconnect_for(number);
     state.update(cx, |s, cx| {
         s.switching = Some(number);
         cx.notify();
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let result = cx
+        let (seen, result) = cx
             .background_executor()
-            .spawn(async move { cswap::switch(number) })
+            .spawn(async move {
+                let seen = if reconnect {
+                    remote::baseline_round()
+                } else {
+                    Vec::new()
+                };
+                (seen, cswap::switch(number))
+            })
             .await;
         let ok = result.is_ok();
         let _ = state.update(cx, |s, cx| {
@@ -905,6 +931,9 @@ pub fn switch_account(cx: &mut App, number: u32) {
             // a switch from a shortcut or a notification has no popover to show it
             if ok && cx.global::<Globals>().window.is_none() {
                 notify_switched(cx, number, false);
+            }
+            if ok && reconnect {
+                remote::watch(cx, number, seen);
             }
             refresh_accounts(cx);
         });

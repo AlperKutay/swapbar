@@ -3,6 +3,8 @@
 //! loop (`GetMessageW` + `DispatchMessageW` for the whole thread) delivers them to it.
 //! The handlers only queue work for gpui, so they never re-enter an update.
 
+pub mod console;
+
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 

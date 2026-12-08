@@ -1032,7 +1032,22 @@ fn account_settings_row(
                             toggle(format!("enable-{n}"), enabled, move |on, cx| {
                                 crate::set_account_enabled(cx, n, on)
                             }),
-                        )),
+                        ))
+                        // only while Auto-switch › Bring Remote Control back is on
+                        .when(s.prefs.rc_reconnect, |d| {
+                            d.child(labelled_toggle(
+                                "Remote Control",
+                                toggle(
+                                    format!("rc-{n}"),
+                                    s.prefs.rc_reconnect_for(n),
+                                    move |on, cx| {
+                                        crate::update_prefs(cx, |p| {
+                                            p.set_rc_reconnect_account(n, on)
+                                        })
+                                    },
+                                ),
+                            ))
+                        }),
                 ),
         )
         .when_some(switch_at, |d, line| d.child(line))
@@ -1216,6 +1231,20 @@ fn page_autoswitch(s: &AppState) -> impl IntoElement {
                 crate::update_prefs(cx, |p| p.auto_switch = on);
                 if on {
                     crate::reload_accounts(cx, true);
+                }
+            }),
+        ), row(
+            l("Bring Remote Control back", "Remote Control'ü geri aç"),
+            Some(if cfg!(target_os = "macos") {
+                l("Claude Code stops a session's Remote Control when the account changes. After a switch, Swapbar types `/remote-control` into those sessions in Terminal; each comes back as a new session under the new account. An account can opt out in Accounts.", "Hesap değişince Claude Code oturumun Remote Control'ünü kapatır. Swapbar geçişten sonra Terminal'deki o oturumlara `/remote-control` yazar; her biri yeni hesap altında yeni bir oturum olarak geri gelir. Hesaplar sayfasından hesap bazında kapatılabilir.")
+            } else {
+                l("Claude Code stops a session's Remote Control when the account changes. After a switch, Swapbar types `/remote-control` into those terminal sessions; each comes back as a new session under the new account. An account can opt out in Accounts.", "Hesap değişince Claude Code oturumun Remote Control'ünü kapatır. Swapbar geçişten sonra o terminal oturumlarına `/remote-control` yazar; her biri yeni hesap altında yeni bir oturum olarak geri gelir. Hesaplar sayfasından hesap bazında kapatılabilir.")
+            }),
+            toggle("rc-reconnect", s.prefs.rc_reconnect, |on, cx| {
+                crate::update_prefs(cx, |p| p.rc_reconnect = on);
+                if on {
+                    // macOS asks about controlling Terminal now, not at the first switch
+                    crate::remote::probe(cx);
                 }
             }),
         )]))

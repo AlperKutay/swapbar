@@ -33,6 +33,7 @@ Swapbar shows the 5h, 7d and per-model (Fable) quotas of every cswap account at 
 - **Switch suggestion.** When the current account's tightest window drops to the low-quota level (15% left by default), a banner names the account with the most room and switches to it in one click. That account is also marked **suggested** in the list.
 - **Notifications.** A notification when the current account runs low, with a **Switch** button for the best other account, another when a depleted account's quota resets, and a warning 3 days before an account's saved login expires (claude-swap 0.27+), with **Sign in again** on its row.
 - **Why usage is missing.** When cswap can't fetch an account's usage, the row says why and when it tries again: "couldn't fetch usage: rate limited · retrying at 14:32" (claude-swap 0.27+).
+- **Remote Control after a switch (experimental).** Claude Code stops a session's Remote Control when the account changes. With Settings › Auto-switch › **Bring Remote Control back** on, Swapbar types `/remote-control` into the sessions that lost it; each comes back as a new session under the new account. It works for sessions in Terminal on macOS and in a console on Windows, never types into a dialog, and can be turned off per account. Off by default.
 - **Global shortcuts.** `⌃⌥S` opens Swapbar from any app; `⌃⌥⇧S` switches to the account with the most quota left. No Accessibility permission needed.
 - **Update check.** Swapbar checks GitHub for a new release at launch and every 6 hours and shows a **Download** banner when one is out. It checks PyPI for a new claude-swap too, and **Update** runs `cswap upgrade`.
 - **Quota in the menu bar.** The Swapbar icon is followed by the active account's quota, as `5h` or `5h · 7d`, shown as remaining or used.
@@ -163,6 +164,8 @@ The popover and settings screenshots use demo accounts and generated transcripts
 - `src/i18n.rs`: English/Turkish strings (`l()`, `lf!`) and cswap time strings in Turkish
 - `src/dialog.rs`: native NSAlert confirmations and text prompts
 - `src/advice.rs`: switch suggestion, pace, notification events
+- `src/remote.rs`: bringing Remote Control back after a switch: reading a Claude Code screen, deciding whether typing is safe, the watch and its log
+- `src/terminal_app.rs`: reading and typing into Terminal tabs over AppleScript (macOS); `src/win/console.rs` does the same for Windows consoles
 - `src/usage.rs`: JSONL scanner, cache, period summaries
 - `src/pricing.rs`: model prices
 - `src/assets.rs`: embedded SVG icons (AssetSource)

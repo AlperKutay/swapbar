@@ -55,6 +55,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>Swapbar types /remote-control into your Claude Code sessions in Terminal after an account switch, when that is turned on in Settings.</string>
   <key>NSHumanReadableCopyright</key><string>© 2026 Mustafa Afat. MIT License.</string>
 </dict>
 </plist>
