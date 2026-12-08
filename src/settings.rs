@@ -124,6 +124,11 @@ pub struct Prefs {
     /// Run a `cswap auto` round with every account refresh, switching by cswap's
     /// `autoswitch.*` settings.
     pub auto_switch: bool,
+    /// After a switch, type `/remote-control` into the Claude Code sessions whose Remote
+    /// Control stopped because the account changed.
+    pub rc_reconnect: bool,
+    /// Account slot numbers left out of that: a switch onto one of them reconnects nothing.
+    pub rc_reconnect_off: Vec<u32>,
 }
 
 impl Default for Prefs {
@@ -150,6 +155,8 @@ impl Default for Prefs {
             check_updates: true,
             hotkeys: true,
             auto_switch: false,
+            rc_reconnect: false,
+            rc_reconnect_off: Vec::new(),
         }
     }
 }
@@ -183,6 +190,18 @@ impl Prefs {
             self.hidden_accounts.remove(i);
         } else {
             self.hidden_accounts.push(number);
+        }
+    }
+
+    /// Whether a switch onto this account brings Remote Control back.
+    pub fn rc_reconnect_for(&self, number: u32) -> bool {
+        self.rc_reconnect && !self.rc_reconnect_off.contains(&number)
+    }
+
+    pub fn set_rc_reconnect_account(&mut self, number: u32, on: bool) {
+        self.rc_reconnect_off.retain(|n| *n != number);
+        if !on {
+            self.rc_reconnect_off.push(number);
         }
     }
 }
@@ -304,5 +323,48 @@ mod tests {
         assert!(p.is_hidden(2));
         p.toggle_hidden(2);
         assert!(!p.is_hidden(2));
+    }
+
+    #[test]
+    fn reconnect_is_off_until_turned_on() {
+        assert!(!Prefs::default().rc_reconnect_for(1));
+    }
+
+    #[test]
+    fn reconnect_covers_every_account_once_on() {
+        let p = Prefs {
+            rc_reconnect: true,
+            ..Prefs::default()
+        };
+        assert!(p.rc_reconnect_for(1) && p.rc_reconnect_for(7));
+    }
+
+    #[test]
+    fn an_account_can_be_left_out_of_reconnect_and_put_back() {
+        let mut p = Prefs {
+            rc_reconnect: true,
+            ..Prefs::default()
+        };
+        p.set_rc_reconnect_account(2, false);
+        assert!(!p.rc_reconnect_for(2));
+        assert!(p.rc_reconnect_for(1));
+        p.set_rc_reconnect_account(2, true);
+        assert!(p.rc_reconnect_for(2));
+    }
+
+    #[test]
+    fn leaving_an_account_out_twice_lists_it_once() {
+        let mut p = Prefs::default();
+        p.set_rc_reconnect_account(2, false);
+        p.set_rc_reconnect_account(2, false);
+        assert_eq!(p.rc_reconnect_off, vec![2]);
+    }
+
+    #[test]
+    fn an_account_left_out_stays_out_while_reconnect_is_off() {
+        let mut p = Prefs::default();
+        p.set_rc_reconnect_account(2, false);
+        p.rc_reconnect = true;
+        assert!(!p.rc_reconnect_for(2));
     }
 }

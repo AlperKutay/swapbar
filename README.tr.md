@@ -33,6 +33,7 @@ Swapbar tüm cswap hesaplarının 5h, 7d ve model bazlı (Fable) kotalarını te
 - **Geçiş önerisi.** Aktif hesabın en dar penceresi düşük kota seviyesine (varsayılan %15 kalan) inince, en çok kotası kalan hesabı gösteren bir banner çıkar ve tek tıkla o hesaba geçilir. Bu hesap listede **suggested** olarak işaretlenir.
 - **Bildirimler.** Aktif hesabın kotası azalınca en uygun hesaba geçmek için **Switch** butonlu bir bildirim, tükenmiş bir hesabın kotası sıfırlanınca ayrı bir bildirim, bir hesabın kayıtlı girişinin süresi dolmadan 3 gün önce de bir uyarı gelir (claude-swap 0.27+); hesabın satırında **Yeniden giriş yap** çıkar.
 - **Kullanım neden yok.** cswap bir hesabın kullanımını alamayınca satır nedenini ve ne zaman yeniden deneyeceğini söyler: "kullanım alınamadı: istek sınırı · yeniden deneme 14:32" (claude-swap 0.27+).
+- **Geçişten sonra Remote Control (deneysel).** Hesap değişince Claude Code oturumun Remote Control'ünü kapatır. Ayarlar › Otomatik geçiş › **Remote Control'ü geri aç** açıkken Swapbar, bağlantısı düşen oturumlara `/remote-control` yazar; her biri yeni hesap altında yeni bir oturum olarak geri gelir. macOS'ta Terminal'deki, Windows'ta konsoldaki oturumlarda çalışır, açık bir pencereye yazmaz ve hesap bazında kapatılabilir. Varsayılan olarak kapalıdır.
 - **Global kısayollar.** `⌃⌥S` her uygulamadan Swapbar'ı açar; `⌃⌥⇧S` en çok kotası kalan hesaba geçer. Erişilebilirlik izni gerekmez.
 - **Güncelleme kontrolü.** Swapbar açılışta ve 6 saatte bir GitHub'da yeni sürüm arar; yeni sürüm varsa **Download** banner'ı gösterir. PyPI'da yeni bir claude-swap sürümü de arar; **Güncelle** `cswap upgrade` çalıştırır.
 - **Menü çubuğunda kota.** Swapbar ikonunun yanında aktif hesabın kotası `5h` ya da `5h · 7d` olarak, kalan veya kullanılan şeklinde görünür.
@@ -163,6 +164,8 @@ Popover ve ayar ekran görüntülerinde demo hesaplar ve üretilmiş transkriptl
 - `src/i18n.rs`: İngilizce/Türkçe metinler (`l()`, `lf!`) ve cswap zaman metinlerinin Türkçesi
 - `src/dialog.rs`: native NSAlert onay ve metin girişi
 - `src/advice.rs`: geçiş önerisi, tempo, bildirim olayları
+- `src/remote.rs`: geçişten sonra Remote Control'ü geri açma: Claude Code ekranını okuma, yazmanın güvenli olup olmadığına karar verme, izleme ve günlüğü
+- `src/terminal_app.rs`: AppleScript ile Terminal sekmelerini okuma ve yazma (macOS); Windows konsolları için aynısını `src/win/console.rs` yapar
 - `src/usage.rs`: JSONL tarayıcı, önbellek, dönem özetleri
 - `src/pricing.rs`: model fiyatları
 - `src/assets.rs`: gömülü SVG ikonlar (AssetSource)
