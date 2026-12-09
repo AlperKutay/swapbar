@@ -4,6 +4,7 @@
     windows_subsystem = "windows"
 )]
 
+mod account_moves;
 mod advice;
 mod assets;
 mod attribution;
@@ -377,6 +378,28 @@ fn main() {
     statusbar::remove();
 }
 
+/// Approve every pair of cswap's accounts in Claude Code's config, before cswap may
+/// switch (see `account_moves`). A failure waits for the next refresh.
+fn keep_sessions_round() {
+    if let Err(e) = account_moves::ensure() {
+        account_moves::note(e);
+    }
+}
+
+/// The Keep sessions setting changed: approve the pairs now, or take back Swapbar's.
+pub fn set_keep_sessions(cx: &mut App, on: bool) {
+    update_prefs(cx, |p| p.keep_sessions = on);
+    cx.background_executor()
+        .spawn(async move {
+            if on {
+                keep_sessions_round();
+            } else if let Err(e) = account_moves::withdraw() {
+                account_moves::note(e);
+            }
+        })
+        .detach();
+}
+
 pub fn refresh_accounts(cx: &mut App) {
     reload_accounts(cx, false);
 }
@@ -393,6 +416,7 @@ pub fn reload_accounts(cx: &mut App, auto_switch: bool) {
     let auto_switch = auto_switch && s.prefs.auto_switch && s.switching.is_none();
     // which account cswap would pick isn't known yet, so this is taken for any of them
     let reconnect = auto_switch && s.prefs.rc_reconnect;
+    let keep_sessions = s.prefs.keep_sessions;
     state.update(cx, |s, cx| {
         s.accounts_loading = true;
         cx.notify();
@@ -401,6 +425,9 @@ pub fn reload_accounts(cx: &mut App, auto_switch: bool) {
         let (seen, switched, result) = cx
             .background_executor()
             .spawn(async move {
+                if keep_sessions {
+                    keep_sessions_round();
+                }
                 let seen = if reconnect {
                     remote::baseline_round()
                 } else {
@@ -903,6 +930,7 @@ pub fn switch_account(cx: &mut App, number: u32) {
         return;
     }
     let reconnect = state.read(cx).prefs.rc_reconnect_for(number);
+    let keep_sessions = state.read(cx).prefs.keep_sessions;
     state.update(cx, |s, cx| {
         s.switching = Some(number);
         cx.notify();
@@ -911,6 +939,9 @@ pub fn switch_account(cx: &mut App, number: u32) {
         let (seen, result) = cx
             .background_executor()
             .spawn(async move {
+                if keep_sessions {
+                    keep_sessions_round();
+                }
                 let seen = if reconnect {
                     remote::baseline_round()
                 } else {
