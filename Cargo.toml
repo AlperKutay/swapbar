@@ -7,7 +7,9 @@ edition = "2024"
 chrono = "0.4.45"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = "1.0.154"
+# Claude Code's config is written back with its keys where they were (preserve_order)
+# and its numbers exactly as they were read (float_roundtrip)
+serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block = "0.1"

@@ -1247,6 +1247,10 @@ fn page_autoswitch(s: &AppState) -> impl IntoElement {
                     crate::remote::probe(cx);
                 }
             }),
+        ), row(
+            l("Keep sessions going after a switch", "Geçişten sonra oturumlar sürsün"),
+            Some(l("When the account changes, Claude Code stops each open session and asks whether to continue under the new one, so work waits until someone answers. Swapbar gives Claude Code's \"Continue, and don't ask again\" answer ahead of time for every pair of your cswap accounts. A session's history, including the files Claude read, then goes on under whichever account is in use, and that account's organization admins may be able to read it. Turning this off takes back only the answers Swapbar gave.", "Hesap değişince Claude Code açık her oturumu durdurup yeni hesapla devam edilsin mi diye sorar; cevap gelene kadar iş bekler. Swapbar, cswap'taki her hesap çifti için Claude Code'un \"Continue, and don't ask again\" cevabını önceden verir. Oturumun geçmişi (Claude'un okuduğu dosyalar dahil) o an kullanılan hesapla sürer ve o hesabın organizasyon yöneticileri görebilir. Kapatınca yalnızca Swapbar'ın verdiği cevaplar geri alınır.")),
+            toggle("keep-sessions", s.prefs.keep_sessions, |on, cx| crate::set_keep_sessions(cx, on)),
         )]))
         .child(heading(l("Thresholds", "Eşikler")))
         .child(div().text_size(px(11.0)).text_color(c(t().secondary)).mb_2().child(l("These are cswap's own settings (`cswap config`). They drive Swapbar's automatic switching and `cswap auto`.", "Bunlar cswap'ın kendi ayarları (`cswap config`); Swapbar'ın otomatik geçişini ve `cswap auto`'yu yönetir.")))

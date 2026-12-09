@@ -129,6 +129,9 @@ pub struct Prefs {
     pub rc_reconnect: bool,
     /// Account slot numbers left out of that: a switch onto one of them reconnects nothing.
     pub rc_reconnect_off: Vec<u32>,
+    /// Answer Claude Code's "This session belongs to another account" question ahead of
+    /// time for every pair of cswap's accounts, so open sessions go on after a switch.
+    pub keep_sessions: bool,
 }
 
 impl Default for Prefs {
@@ -157,6 +160,7 @@ impl Default for Prefs {
             auto_switch: false,
             rc_reconnect: false,
             rc_reconnect_off: Vec::new(),
+            keep_sessions: false,
         }
     }
 }
