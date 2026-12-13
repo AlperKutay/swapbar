@@ -26,6 +26,7 @@ Swapbar tüm cswap hesaplarının 5h, 7d ve model bazlı (Fable) kotalarını te
 
 ## Özellikler
 
+- **API anahtarları.** **Ayarlar › Hesaplar › API anahtarı ekle…** seçeneğini veya kurulum asistanını kullanın. Anthropic Console anahtarınızı maskeli alana yapıştırın. Swapbar anahtarı standart girdiden `cswap add-token -` komutuna iletir. cswap anahtarı çevrimiçi doğrulamadan ayrı bir hesap olarak kaydeder. Hesaplar bölümünden adını değiştirebilirsiniz. API kullanımı ayrıca ücretlendirilir.
 - **Kurulum asistanı.** İlk açılışta Swapbar, Claude Code ve claude-swap'ın kurulu olup olmadığına bakar, claude-swap eksikse `uv` ile kurar (gerekirse önce `uv`'yi de kurar) ve hesaplarınızı tek tek ekler: her hesap tarayıcıda `claude auth login` ile giriş yapar, cswap girişi saklar ve Claude Code kullandığı hesaba geri döner.
 - **Tüm hesaplar tek bakışta.** Her hesap için paketi (Max 20x, Max 5x, Pro, Team Premium/Standard), 5h, 7d ve model bazlı (Fable) çubuklar ve sıfırlanmaya kalan süre; varsa harcama limiti de (ör. "$13.50 / $50.00"). Sadece kullanıma göre faturalanan hesaplarda (bazı Enterprise hesapları gibi) kota bu harcama limitidir. Çubuk düşük kota seviyesinde (varsayılan %15 kalan) kırmızıya, bunun 25 puan üstünde sarıya döner.
 - **Tek tıkla geçiş.** Pasif bir hesaba tıklamak `cswap switch` çalıştırır. Aktif hesap **current**, otomatik rotasyon dışındaki hesaplar **paused** olarak işaretlenir.

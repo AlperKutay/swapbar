@@ -214,6 +214,31 @@ impl SetupRoot {
         .detach();
     }
 
+    fn add_api_key(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.job = Job::Saving;
+        self.error = None;
+        self.notice = None;
+        self.hint = None;
+        cx.notify();
+        let this = cx.entity().downgrade();
+        crate::prompt_api_key(cx, move |result, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.job = Job::Idle;
+                match result {
+                    Some(Ok(())) => {
+                        this.notice = Some(l("API key added.", "API anahtarı eklendi.").into())
+                    }
+                    Some(Err(e)) => this.error = Some(e),
+                    None => {}
+                }
+                cx.notify();
+            });
+        });
+    }
+
     /// Save the account Claude Code is already signed in to.
     fn add_signed_in(&mut self, cx: &mut Context<Self>) {
         if self.busy() {
@@ -805,7 +830,7 @@ impl SetupRoot {
                 )))
             }
             None => col.child(title(l("Add your accounts", "Hesaplarını ekle"))).child(lead(
-                l("Each account signs in once, in your browser. cswap keeps its login so Swapbar can switch to it later. While you sign in, Claude Code uses the new account; Swapbar switches it back afterwards.", "Her hesap tarayıcında bir kez giriş yapar. cswap girişi saklar, böylece Swapbar sonra o hesaba geçebilir. Giriş sırasında Claude Code yeni hesabı kullanır; Swapbar sonra geri döndürür."),
+                l("Sign in through your browser or add an API key. cswap saves each account. After browser sign-in, Swapbar switches Claude Code back to your previous account.", "Tarayıcıdan giriş yap veya API anahtarı ekle. cswap her hesabı kaydeder. Tarayıcıdan giriş yaptıktan sonra Swapbar, Claude Code’u önceki hesabına döndürür."),
             )),
         };
 
@@ -941,6 +966,12 @@ impl SetupRoot {
                     ),
                 },
             });
+        }
+        if repair.is_none() {
+            actions.push(crate::settings_ui::api_key_row(
+                !self.busy(),
+                self.listener(cx, Self::add_api_key),
+            ));
         }
         col = col
             .child(heading(if repair.is_some() {

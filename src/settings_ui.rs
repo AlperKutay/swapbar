@@ -1122,6 +1122,25 @@ fn duplicate_warning(w: &str) -> String {
     }
 }
 
+pub(crate) fn api_key_row(
+    enabled: bool,
+    on_click: impl Fn(&mut App) + 'static,
+) -> gpui::AnyElement {
+    row(
+        l("Anthropic API key", "Anthropic API anahtarı"),
+        Some(l(
+            "Use a Console key without signing in. API usage is billed per token.",
+            "Giriş yapmadan Console anahtarı kullan. API kullanımı token başına ücretlendirilir.",
+        )),
+        primary_button(
+            "add-api-key",
+            l("Add API key…", "API anahtarı ekle…"),
+            enabled,
+            on_click,
+        ),
+    )
+}
+
 fn page_accounts(s: &AppState) -> impl IntoElement {
     let mut rows: Vec<gpui::AnyElement> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -1190,6 +1209,7 @@ fn page_accounts(s: &AppState) -> impl IntoElement {
                     crate::onboarding::open(cx, crate::onboarding::Entry::AddAccount)
                 }),
             ),
+            api_key_row(true, crate::add_api_key),
             row(
                 l("Setup assistant", "Kurulum asistanı"),
                 Some(l("Check Claude Code and claude-swap, and walk through adding accounts again.", "Claude Code ve claude-swap'ı kontrol et, hesap ekleme adımlarını yeniden izle.")),

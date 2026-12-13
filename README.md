@@ -26,6 +26,7 @@ Swapbar shows the 5h, 7d and per-model (Fable) quotas of every cswap account at 
 
 ## Features
 
+- **API keys.** Choose **Settings › Accounts › Add API key…** or use the setup assistant. Paste an Anthropic Console key into the masked field. Swapbar passes it to `cswap add-token -` over standard input. cswap saves a separate account without checking the key online. You can rename it under Accounts. API usage is billed separately.
 - **Setup assistant.** On first run Swapbar checks for Claude Code and claude-swap, installs claude-swap if it's missing (with `uv`, installing `uv` too if needed), and adds your accounts one by one: each signs in through `claude auth login` in the browser, cswap saves the login, and Claude Code switches back to the account it was using.
 - **All accounts, one glance.** Each account shows its plan (Max 20x, Max 5x, Pro, Team Premium/Standard) and gets 5h, 7d and per-model (Fable) bars with time to reset, plus its spend limit when it has one (e.g. "$13.50 / $50.00"). For seats billed by usage alone, such as some Enterprise seats, the spend limit is the quota. A bar turns red at the low-quota level (15% left by default) and yellow 25 points above it.
 - **One-click switching.** Click an inactive account to run `cswap switch`. The active account is marked **current**, and accounts left out of auto-rotation show as **paused**.

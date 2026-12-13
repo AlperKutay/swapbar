@@ -37,6 +37,7 @@ pub struct Alert {
     /// Show a text field with this initial value.
     pub input: Option<String>,
     pub placeholder: Option<String>,
+    secure: bool,
 }
 
 impl Alert {
@@ -52,12 +53,18 @@ impl Alert {
             destructive: false,
             input: None,
             placeholder: None,
+            secure: false,
         }
     }
 
     pub fn destructive(mut self) -> Alert {
         self.destructive = true;
         self
+    }
+
+    pub fn with_secret(mut self) -> Alert {
+        self.secure = true;
+        self.with_input("", "sk-ant-…")
     }
 
     pub fn with_input(mut self, value: impl Into<String>, placeholder: impl Into<String>) -> Alert {
@@ -176,7 +183,7 @@ fn run_input(a: &Alert) -> Option<String> {
         bold: HFONT::default(),
         answer: None,
     };
-    let template = template();
+    let template = template(a.secure);
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         DialogBoxIndirectParamW(
@@ -192,7 +199,7 @@ fn run_input(a: &Alert) -> Option<String> {
 
 /// An in-memory DLGTEMPLATE: two labels, an edit field and two buttons. Positions are
 /// placeholders; `layout` sizes everything to the text when the dialog opens.
-fn template() -> Vec<u32> {
+fn template(secure: bool) -> Vec<u32> {
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_CHILD: u32 = 0x4000_0000;
     const WS_VISIBLE: u32 = 0x1000_0000;
@@ -203,6 +210,7 @@ fn template() -> Vec<u32> {
     const DS_SETFONT: u32 = 0x40;
     const DS_MODALFRAME: u32 = 0x80;
     const SS_NOPREFIX: u32 = 0x80;
+    const ES_PASSWORD: u32 = 0x20;
     const ES_AUTOHSCROLL: u32 = 0x80;
     const BS_DEFPUSHBUTTON: u32 = 0x1;
     const BUTTON: u16 = 0x80;
@@ -222,10 +230,11 @@ fn template() -> Vec<u32> {
     push_str(&mut t, crate::APP_NAME);
     t.push(9);
     push_str(&mut t, "Segoe UI");
+    let edit_style = WS_TABSTOP | ES_AUTOHSCROLL | if secure { ES_PASSWORD } else { 0 };
     let items: [(u32, u32, i32, u16); 5] = [
         (SS_NOPREFIX, 0, ID_TITLE, STATIC),
         (SS_NOPREFIX, 0, ID_MESSAGE, STATIC),
-        (WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, ID_EDIT, EDIT),
+        (edit_style, WS_EX_CLIENTEDGE, ID_EDIT, EDIT),
         (WS_TABSTOP | BS_DEFPUSHBUTTON, 0, IDOK.0, BUTTON),
         (WS_TABSTOP, 0, IDCANCEL.0, BUTTON),
     ];

@@ -45,6 +45,7 @@ pub struct Alert {
     /// Show a text field with this initial value.
     pub input: Option<String>,
     pub placeholder: Option<String>,
+    secure: bool,
 }
 
 impl Alert {
@@ -60,12 +61,18 @@ impl Alert {
             destructive: false,
             input: None,
             placeholder: None,
+            secure: false,
         }
     }
 
     pub fn destructive(mut self) -> Alert {
         self.destructive = true;
         self
+    }
+
+    pub fn with_secret(mut self) -> Alert {
+        self.secure = true;
+        self.with_input("", "sk-ant-…")
     }
 
     pub fn with_input(mut self, value: impl Into<String>, placeholder: impl Into<String>) -> Alert {
@@ -116,7 +123,11 @@ fn run_modal(a: &Alert) -> Option<String> {
         let field: id = match &a.input {
             Some(value) => {
                 let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(280.0, 24.0));
-                let field: id = msg_send![class!(NSTextField), alloc];
+                let field: id = if a.secure {
+                    msg_send![class!(NSSecureTextField), alloc]
+                } else {
+                    msg_send![class!(NSTextField), alloc]
+                };
                 let field: id = msg_send![field, initWithFrame: frame];
                 let _: () = msg_send![field, setStringValue: ns(value)];
                 if let Some(p) = &a.placeholder {

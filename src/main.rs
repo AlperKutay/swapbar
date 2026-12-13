@@ -507,6 +507,56 @@ fn account_command(cx: &mut App, f: impl FnOnce() -> Result<(), String> + Send +
     .detach();
 }
 
+/// A cancelled prompt leaves both the account list and the current login alone.
+fn prompt_api_key(cx: &mut App, done: impl FnOnce(Option<Result<(), String>>, &mut App) + 'static) {
+    let prompt = dialog::Alert::confirm(
+        l("Add an Anthropic API key", "Anthropic API anahtarı ekle"),
+        l(
+            "Paste a key from Anthropic Console. cswap saves it as a separate account. API usage is billed separately.",
+            "Anthropic Console anahtarını yapıştır. cswap anahtarı ayrı bir hesap olarak kaydeder. API kullanımı ayrıca ücretlendirilir.",
+        ),
+        l("Add", "Ekle"),
+    )
+    .with_secret();
+    let answer = dialog::show(prompt);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                answer
+                    .recv()
+                    .ok()
+                    .flatten()
+                    .map(|key| cswap::add_api_key(&key))
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            if matches!(result, Some(Ok(()))) {
+                refresh_accounts(cx);
+            }
+            done(result, cx);
+        });
+    })
+    .detach();
+}
+
+fn add_api_key(cx: &mut App) {
+    prompt_api_key(cx, |result, cx| {
+        if let Some(Err(message)) = result {
+            let alert = dialog::Alert::confirm(
+                l("API key not added", "API anahtarı eklenemedi"),
+                message,
+                l("Try again", "Tekrar dene"),
+            );
+            dialog::ask(cx, alert, |retry, cx| {
+                if retry.is_some() {
+                    add_api_key(cx);
+                }
+            });
+        }
+    });
+}
+
 pub fn remove_account(cx: &mut App, number: u32) {
     let Some(acc) = account(cx, number) else {
         return;

@@ -350,7 +350,7 @@ fn run(args: &[&str]) -> Result<String, String> {
     run_with_input(args, None)
 }
 
-/// Run cswap, answering its `[y/N]` prompt with `input` when given (cswap has no `--yes`).
+/// Supply optional stdin and close the pipe before waiting for cswap.
 fn run_with_input(args: &[&str], input: Option<&str>) -> Result<String, String> {
     use std::io::Write;
     use std::process::Stdio;
@@ -529,6 +529,39 @@ pub fn add_current(alias: Option<&str>) -> Result<(), String> {
     run(&args).map(|_| ())
 }
 
+/// cswap also accepts OAuth tokens here. Keep this prompt limited to Console keys.
+/// Never forward subprocess output to the UI, since it could echo the key.
+pub fn add_api_key(key: &str) -> Result<(), String> {
+    register_api_key(key, run_with_input)
+}
+
+fn register_api_key(
+    key: &str,
+    run: impl FnOnce(&[&str], Option<&str>) -> Result<String, String>,
+) -> Result<(), String> {
+    let key = key.trim();
+    if !key.strip_prefix("sk-ant-").is_some_and(|suffix| {
+        !suffix.starts_with("oat")
+            && !suffix.starts_with("sid")
+            && suffix.bytes().any(|b| b.is_ascii_alphanumeric())
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) {
+        return Err(l(
+            "Enter an Anthropic Console API key starting with sk-ant-.",
+            "sk-ant- ile başlayan bir Anthropic Console API anahtarı gir.",
+        )
+        .into());
+    }
+    run(&["add-token", "-"], Some(key)).map(|_| ()).map_err(|_| {
+        l(
+            "Could not add the API key. Check the key and make sure claude-swap supports add-token.",
+            "API anahtarı eklenemedi. Anahtarı ve claude-swap sürümünün add-token desteğini kontrol et.",
+        ).into()
+    })
+}
+
 pub fn remove(number: u32) -> Result<(), String> {
     run_with_input(&["remove", &number.to_string()], Some("y\n")).map(|_| ())
 }
@@ -654,6 +687,44 @@ pub fn swap_slots(a: u32, b: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_key_goes_only_to_stdin() {
+        for key in [
+            "sk-ant-api03-example_1",
+            "sk-ant-usr-example",
+            "sk-ant-svc-example",
+        ] {
+            register_api_key(&format!(" {key}\n"), |args, stdin| {
+                assert_eq!(args, ["add-token", "-"]);
+                assert_eq!(stdin, Some(key));
+                Ok(String::new())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn invalid_keys_and_login_tokens_never_reach_cswap() {
+        for key in [
+            "",
+            "sk-ant-",
+            "other",
+            "sk-ant-oat01-example",
+            "sk-ant-sid01-example",
+            "sk-ant-a b",
+            "sk-ant-a\nb",
+        ] {
+            assert!(register_api_key(key, |_, _| panic!("unexpected command")).is_err());
+        }
+    }
+
+    #[test]
+    fn api_key_errors_hide_subprocess_output() {
+        let key = "sk-ant-api03-example";
+        let error = register_api_key(key, |_, _| Err(format!("failed: {key}"))).unwrap_err();
+        assert!(!error.contains(key));
+    }
 
     fn oauth(org_type: &str, org_tier: &str, user_tier: &str) -> OauthAccount {
         OauthAccount {
