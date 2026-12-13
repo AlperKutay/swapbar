@@ -542,6 +542,7 @@ fn register_api_key(
     let key = key.trim();
     if !key.strip_prefix("sk-ant-").is_some_and(|suffix| {
         !suffix.starts_with("oat")
+            && !suffix.starts_with("ort")
             && !suffix.starts_with("sid")
             && suffix.bytes().any(|b| b.is_ascii_alphanumeric())
             && suffix
@@ -711,6 +712,7 @@ mod tests {
             "sk-ant-",
             "other",
             "sk-ant-oat01-example",
+            "sk-ant-ort01-example",
             "sk-ant-sid01-example",
             "sk-ant-a b",
             "sk-ant-a\nb",

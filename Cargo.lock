@@ -5211,7 +5211,7 @@ dependencies = [
 
 [[package]]
 name = "swapbar"
-version = "0.4.1-fork.7"
+version = "0.4.1-fork.8"
 dependencies = [
  "block",
  "chrono",
