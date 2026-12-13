@@ -160,6 +160,10 @@ pub struct Account {
 }
 
 impl Account {
+    pub fn is_api_key(&self) -> bool {
+        self.usage_status.as_deref() == Some("api_key")
+    }
+
     /// The alias if there is one, else the email.
     pub fn name(&self) -> &str {
         self.alias

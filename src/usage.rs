@@ -449,7 +449,7 @@ impl Period {
 
 /// When `d` begins in `tz`. A DST change at midnight can skip it (the day
 /// starts at 01:00) or repeat it (the first one counts).
-fn day_start<Tz: TimeZone>(tz: &Tz, d: NaiveDate) -> i64 {
+pub(crate) fn day_start<Tz: TimeZone>(tz: &Tz, d: NaiveDate) -> i64 {
     (0..3)
         .filter_map(|h| d.and_hms_opt(h, 0, 0))
         .find_map(|t| tz.from_local_datetime(&t).earliest())
@@ -505,6 +505,12 @@ pub struct Summary {
     pub by_account: Vec<(Owner, Totals)>,
 }
 
+impl Rec {
+    pub fn cost(&self, rate: Rate) -> f64 {
+        rate.cost(self.i, self.cr, self.cc - self.c1, self.c1, self.o)
+    }
+}
+
 pub fn summarize(recs: &[Rec], period: Period, prices: &PriceBook) -> Summary {
     let start = period.start();
     let mut total = Totals::default();
@@ -523,7 +529,7 @@ pub fn summarize(recs: &[Rec], period: Period, prices: &PriceBook) -> Summary {
         let cost = if r.inc {
             Some(0.0)
         } else {
-            rate.map(|rate| rate.cost(r.i, r.cr, r.cc - r.c1, r.c1, r.o))
+            rate.map(|rate| r.cost(rate))
         };
         total.add(r, cost);
         totals.add(r, cost);

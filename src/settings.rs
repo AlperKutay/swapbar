@@ -108,6 +108,8 @@ pub struct Prefs {
     pub show_pace: bool,
     /// Account slot numbers hidden from the popover (still switchable via cswap).
     pub hidden_accounts: Vec<u32>,
+    /// Indexed by cswap account email, independent of aliases and slot order.
+    pub api_budgets: std::collections::BTreeMap<String, crate::budget::Plan>,
     pub accounts_refresh_secs: u64,
     pub usage_refresh_secs: u64,
     pub launch_at_login: bool,
@@ -147,6 +149,7 @@ impl Default for Prefs {
             show_reset_times: true,
             show_pace: true,
             hidden_accounts: Vec::new(),
+            api_budgets: Default::default(),
             accounts_refresh_secs: 60,
             usage_refresh_secs: 120,
             launch_at_login: false,

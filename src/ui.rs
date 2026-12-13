@@ -413,14 +413,107 @@ fn cswap_update_banner(u: &CswapUpdate, upgrading: bool) -> impl IntoElement {
 
 // ---------- accounts ----------
 
+fn api_quota(acc: &Account, state: &AppState) -> impl IntoElement {
+    use crate::budget::{self, Field};
+    let n = acc.number;
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_size(px(11.0))
+        .text_color(c(t().secondary));
+    if let Some(r) = state.api_reading(acc) {
+        let color = r
+            .used_pct()
+            .map(|pct| remaining_color(100.0 - pct, &state.prefs))
+            .unwrap_or(c(t().text));
+        col = col.child(div().text_color(color).child(r.summary()));
+        if let (Some(pct), Some(limit)) = (r.used_pct(), r.limit) {
+            let w = UsageWindow {
+                pct,
+                ..Default::default()
+            };
+            col = col.child(quota_row(
+                "USD",
+                Some(&w),
+                &state.prefs,
+                false,
+                Some(format!("${:.2} / ${limit:.2}", r.spent)),
+            ));
+        }
+        if r.partial {
+            col = col.child(div().text_color(c(t().warn)).child(l(
+                "Partial estimate · some usage could not be priced",
+                "Eksik tahmin · bazı kayıtlar fiyatlandırılamadı",
+            )));
+        }
+        if let Some(label) = r.credit_label() {
+            col = col.child(
+                div()
+                    .text_color(c(if r.expired {
+                        t().warn
+                    } else if r.credit == Some(0.0) {
+                        t().danger
+                    } else {
+                        t().text
+                    }))
+                    .child(label),
+            );
+        }
+    } else {
+        col = col.child(l("Checking local usage…", "Yerel kullanım hesaplanıyor…"));
+    }
+    let link = |id: &str, label: &'static str, field| {
+        div()
+            .id(SharedString::from(format!("{id}-{n}")))
+            .cursor_pointer()
+            .text_color(c(t().accent))
+            .hover(|d| d.opacity(0.8))
+            .child(label)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                budget::edit(cx, n, field);
+            })
+    };
+    col.child(
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(l("API · this device", "API · bu cihaz"))
+            .child(link(
+                "credit",
+                l("Enter balance", "Bakiye gir"),
+                Field::Balance,
+            ))
+            .child(link(
+                "budget",
+                l("Monthly budget", "Aylık bütçe"),
+                Field::Budget,
+            ))
+            .child(
+                div()
+                    .id(SharedString::from(format!("billing-{n}")))
+                    .cursor_pointer()
+                    .text_color(c(t().accent))
+                    .child("Console ↗")
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                        cx.open_url(budget::BILLING);
+                    }),
+            ),
+    )
+}
+
 fn account_row(
     acc: &Account,
-    prefs: &Prefs,
-    switching: Option<u32>,
+    state: &AppState,
     suggested: bool,
     is_last: bool,
     cx: &mut Context<Root>,
 ) -> impl IntoElement {
+    let prefs = &state.prefs;
+    let switching = state.switching;
     let number = acc.number;
     let active = acc.active;
     let usage = acc.usage.as_ref();
@@ -508,7 +601,7 @@ fn account_row(
     let pace = prefs.show_pace && !acc.stale;
     let mut windows: Vec<(&str, Option<&UsageWindow>)> = Vec::new();
     // a seat billed by usage has no 5h window to show as missing
-    if five.is_some() || spend.is_none() {
+    if five.is_some() || (spend.is_none() && !acc.is_api_key()) {
         windows.push(("5h", five));
     }
     if seven.is_some() && prefs.show_seven_day {
@@ -522,6 +615,9 @@ fn account_row(
         );
     }
     let mut quotas = div().flex().flex_col().gap_0p5().pl(px(15.0));
+    if acc.is_api_key() {
+        quotas = quotas.child(api_quota(acc, state));
+    }
     for (label, w) in &windows {
         quotas = quotas.child(quota_row(label, *w, prefs, pace, None));
     }
@@ -560,7 +656,9 @@ fn account_row(
             );
         }
     }
-    if let Some(label) = acc.status_label() {
+    if !acc.is_api_key()
+        && let Some(label) = acc.status_label()
+    {
         quotas = quotas.child(
             div()
                 .pl(px(0.0))
@@ -710,8 +808,7 @@ fn accounts_section(
             for (i, acc) in visible.iter().enumerate() {
                 col = col.child(account_row(
                     acc,
-                    prefs,
-                    state.switching,
+                    state,
                     suggested == Some(acc.number),
                     i + 1 == n,
                     cx,

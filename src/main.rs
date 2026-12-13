@@ -8,6 +8,7 @@ mod account_moves;
 mod advice;
 mod assets;
 mod attribution;
+mod budget;
 mod cswap;
 // The platform modules share one API; the Windows versions live in `win/`.
 #[cfg_attr(target_os = "windows", path = "win/dialog.rs")]
@@ -63,6 +64,7 @@ pub struct AppState {
     pub prices: Arc<PriceBook>,
     pub summary_today: Option<Summary>,
     pub summary_month: Option<Summary>,
+    pub api_readings: std::collections::HashMap<String, budget::Reading>,
     pub usage_scanning: bool,
     pub usage_scanned_once: bool,
     pub prefs: Prefs,
@@ -90,6 +92,7 @@ impl AppState {
             prices: Arc::new(PriceBook::default()),
             summary_today: None,
             summary_month: None,
+            api_readings: Default::default(),
             usage_scanning: false,
             usage_scanned_once: false,
             prefs: Prefs::load(),
@@ -107,6 +110,12 @@ impl AppState {
     pub fn recompute_summary(&mut self) {
         self.summary_today = Some(usage::summarize(&self.records, Period::Today, &self.prices));
         self.summary_month = Some(usage::summarize(&self.records, Period::Month, &self.prices));
+        self.api_readings = budget::calculate(
+            &self.records,
+            &self.prices,
+            &self.prefs,
+            chrono::Local::now(),
+        );
     }
 
     pub fn active_account(&self) -> Option<&cswap::Account> {
@@ -451,6 +460,7 @@ pub fn reload_accounts(cx: &mut App, auto_switch: bool) {
                 Ok(list) => {
                     s.accounts = Some(list);
                     s.accounts_error = None;
+                    s.check_budgets();
                 }
                 Err(e) => s.accounts_error = Some(e),
             }
@@ -495,10 +505,21 @@ fn offer_setup_once(cx: &mut App) {
 /// Run an account command in the background, then reload the list; failures show in
 /// the accounts error line.
 fn account_command(cx: &mut App, f: impl FnOnce() -> Result<(), String> + Send + 'static) {
+    account_command_then(cx, f, |_| {});
+}
+
+fn account_command_then(
+    cx: &mut App,
+    f: impl FnOnce() -> Result<(), String> + Send + 'static,
+    on_success: impl FnOnce(&mut AppState) + 'static,
+) {
     let state = cx.global::<Globals>().state.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let result = cx.background_executor().spawn(async move { f() }).await;
         let _ = state.update(cx, |s, cx| {
+            if result.is_ok() {
+                on_success(s);
+            }
             s.accounts_error = result.err();
             cx.notify();
         });
@@ -572,7 +593,16 @@ pub fn remove_account(cx: &mut App, number: u32) {
     .destructive();
     dialog::ask(cx, alert, move |answer, cx| {
         if answer.is_some() {
-            account_command(cx, move || cswap::remove(number));
+            account_command_then(
+                cx,
+                move || cswap::remove(number),
+                move |s| {
+                    if acc.is_api_key() && s.prefs.api_budgets.remove(&acc.email).is_some() {
+                        s.api_readings.remove(&acc.email);
+                        s.prefs.save();
+                    }
+                },
+            );
         }
     });
 }
@@ -1074,8 +1104,10 @@ pub fn refresh_usage(cx: &mut App) {
             s.usage_scanning = false;
             s.usage_scanned_once = true;
             s.recompute_summary();
+            s.check_budgets();
             cx.notify();
         });
+        let _ = cx.update(update_title);
     })
     .detach();
 }
@@ -1086,6 +1118,28 @@ pub fn update_title(cx: &mut App) {
     let mode = state.prefs.percent_mode;
     let title = match (state.prefs.title_mode, state.active_account()) {
         (TitleMode::Off, _) | (_, None) => String::new(),
+        (_, Some(acc)) if acc.is_api_key() => {
+            let reading = state.api_reading(acc);
+            if cfg!(target_os = "windows") {
+                reading
+                    .and_then(|r| r.used_pct())
+                    .map(|v| format!(" {:.0}%", mode.value(v)))
+                    .unwrap_or_default()
+            } else {
+                match reading {
+                    Some(r) if !r.partial => match (r.credit, r.limit) {
+                        (Some(credit), _) => format!(" ≈${credit:.2}"),
+                        (None, Some(limit)) => format!(
+                            " {} ≈${:.2}",
+                            l("Budget", "Bütçe"),
+                            (limit - r.spent).max(0.0)
+                        ),
+                        _ => format!(" API ≈${:.2} {}", r.spent, l("spent", "harcandı")),
+                    },
+                    _ => " API".into(),
+                }
+            }
+        }
         (tm, Some(acc)) => {
             let u = acc.usage.as_ref();
             let h5 = u
@@ -1111,6 +1165,16 @@ pub fn update_title(cx: &mut App) {
     {
         let tip = match state.active_account() {
             None => APP_NAME.to_string(),
+            Some(acc) if acc.is_api_key() => {
+                let mut tip = format!("{APP_NAME} · {} · API", acc.name());
+                if let Some(r) = state.api_reading(acc) {
+                    tip.push_str(&format!("\n{}", r.summary()));
+                    if let Some(label) = r.credit_label() {
+                        tip.push_str(&format!("\n{label}"));
+                    }
+                }
+                tip
+            }
             Some(acc) => {
                 let u = acc.usage.as_ref();
                 let spend = u.and_then(|u| u.spend.as_ref());

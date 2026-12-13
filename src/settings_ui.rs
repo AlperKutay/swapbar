@@ -970,7 +970,7 @@ fn account_settings_row(
         t().secondary
     };
     // shown while the account rotates, and whenever it has its own point to clear
-    let switch_at = (enabled || acc.threshold.is_some()).then(|| {
+    let switch_at = (!acc.is_api_key() && (enabled || acc.threshold.is_some())).then(|| {
         let global = cfg_num(s.cswap_config.as_ref(), "autoswitch.threshold", 90.0);
         account_threshold(n, acc.threshold, global)
     });
@@ -1051,6 +1051,22 @@ fn account_settings_row(
                 ),
         )
         .when_some(switch_at, |d, line| d.child(line))
+        .when(acc.is_api_key(), |d| {
+            use crate::budget::{self, Field};
+            let summary = s.api_reading(acc).map(|r| r.summary()).unwrap_or_default();
+            d.child(div().text_size(px(11.0)).text_color(c(t().secondary)).child(summary))
+                .when_some(s.api_reading(acc).and_then(|r| r.credit_label()), |d, label| {
+                    d.child(div().text_size(px(11.0)).text_color(c(t().text)).child(label))
+                })
+                .child(div().flex().items_center().gap_1().ml(px(-6.0))
+                    .child(action(format!("credit-{n}"), l("Enter balance", "Bakiye gir"), t().accent, move |cx| budget::edit(cx, n, Field::Balance)))
+                    .child(action(format!("budget-{n}"), l("Monthly budget", "Aylık bütçe"), t().accent, move |cx| budget::edit(cx, n, Field::Budget)))
+                    .child(action(format!("billing-{n}"), l("Billing ↗", "Bakiye ↗"), t().secondary, |cx| cx.open_url(budget::BILLING)))
+                    .child(action(format!("limits-{n}"), l("Spend limits ↗", "Harcama limitleri ↗"), t().secondary, |cx| cx.open_url(budget::LIMITS))))
+                .child(div().text_size(px(10.5)).text_color(c(t().secondary)).child(l(
+                    "Estimates use Claude Code activity on this device. Budgets only warn. Set enforced limits in Console.",
+                    "Tahminler bu cihazdaki Claude Code kayıtlarına dayanır. Bütçe yalnızca uyarır. Kesin limitleri Console’da ayarla.")))
+        })
         .child(
             div()
                 .flex()
@@ -1063,12 +1079,12 @@ fn account_settings_row(
                     t().secondary,
                     move |cx| crate::rename_account(cx, n),
                 ))
-                .child(action(
+                .when(!acc.is_api_key(), |d| d.child(action(
                     format!("relogin-{n}"),
                     l("Sign in again", "Yeniden giriş yap"),
                     relogin_color,
                     move |cx| crate::onboarding::open(cx, crate::onboarding::Entry::Relogin(n)),
-                ))
+                )))
                 .when(!first, |d| {
                     d.child(action(
                         format!("up-{n}"),

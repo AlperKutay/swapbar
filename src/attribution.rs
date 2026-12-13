@@ -127,6 +127,8 @@ struct Sequence {
 #[derive(Deserialize)]
 struct SequenceAccount {
     email: String,
+    kind: Option<String>,
+    added: Option<String>,
 }
 
 /// Everything needed to attribute records, read once per scan.
@@ -134,6 +136,8 @@ struct SequenceAccount {
 pub struct Attribution {
     switches: Vec<Switch>,
     current: Option<u32>,
+    /// A newly registered key cannot own earlier requests in a reused slot.
+    api_added: HashMap<u32, i64>,
     /// slot number → email
     emails: HashMap<u32, Arc<str>>,
 }
@@ -145,6 +149,17 @@ impl Attribution {
         Attribution {
             switches: parse_switch_log(log),
             current: seq.active_account_number,
+            api_added: seq
+                .accounts
+                .iter()
+                .filter_map(|(n, a)| {
+                    if a.kind.as_deref() != Some("api_key") {
+                        return None;
+                    }
+                    let added = chrono::DateTime::parse_from_rfc3339(a.added.as_deref()?).ok()?;
+                    Some((n.parse().ok()?, added.timestamp()))
+                })
+                .collect(),
             emails: seq
                 .accounts
                 .into_iter()
@@ -172,7 +187,10 @@ impl Attribution {
         Attribution::from_parts(&sequence, &log)
     }
 
-    fn account(&self, number: u32) -> Owner {
+    fn account(&self, number: u32, t: i64) -> Owner {
+        if self.api_added.get(&number).is_some_and(|at| t < *at) {
+            return Owner::Unknown;
+        }
         match self.emails.get(&number) {
             Some(e) => Owner::Account(number, e.clone()),
             None => Owner::Account(number, Arc::from(format!("account {number}"))),
@@ -182,15 +200,15 @@ impl Attribution {
     pub fn owner(&self, source: &Source, t: i64) -> Owner {
         match source {
             Source::Default => match account_at(&self.switches, t, self.current) {
-                Some(n) => self.account(n),
+                Some(n) => self.account(n, t),
                 None => Owner::Unknown,
             },
-            Source::Session(n) => self.account(*n),
+            Source::Session(n) => self.account(*n, t),
             Source::Profile(Some(email)) => self
                 .emails
                 .iter()
                 .find(|(_, e)| e.eq_ignore_ascii_case(email))
-                .map(|(n, e)| Owner::Account(*n, e.clone()))
+                .map(|(n, _)| self.account(*n, t))
                 .unwrap_or_else(|| Owner::Email(Arc::from(email.as_str()))),
             Source::Profile(None) => Owner::Unknown,
         }
