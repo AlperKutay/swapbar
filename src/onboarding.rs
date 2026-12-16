@@ -57,6 +57,8 @@ enum Job {
     Idle,
     Checking,
     Installing,
+    /// Installing codex-auth with npm.
+    InstallingCodexAuth,
     /// Waiting for the browser sign-in.
     SigningIn,
     /// Saving the new login with cswap.
@@ -190,6 +192,31 @@ impl SetupRoot {
                 }
                 this.recheck(cx);
             });
+        })
+        .detach();
+    }
+
+    /// The optional step: install codex-auth with npm, then look for the tools again.
+    fn install_codex_auth(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.job = Job::InstallingCodexAuth;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async { setup::install_codex_auth() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.job = Job::Idle;
+                if let Err(e) = result {
+                    this.error = Some(e);
+                }
+                this.recheck(cx);
+            });
+            let _ = cx.update(crate::refresh_codex);
         })
         .detach();
     }
@@ -997,6 +1024,34 @@ impl SetupRoot {
         let p = self.state.read(cx).prefs.clone();
         let notify_on = p.notify_low || p.notify_pace || p.notify_reset || p.notify_login;
         let launch = crate::settings::launch_agent_installed();
+        let codex_step = self
+            .tools
+            .as_ref()
+            .is_some_and(|t| t.offers_codex_auth())
+            .then(|| {
+                let installing = self.job == Job::InstallingCodexAuth;
+                let mut col = div().flex().flex_col().child(heading(l("Codex (optional)", "Codex (isteğe bağlı)"))).child(group(vec![row(
+                    l("Manage Codex accounts", "Codex hesaplarını yönet"),
+                    Some(l(
+                        "Codex is installed. Swapbar manages its accounts through codex-auth, which npm installs.",
+                        "Codex kurulu. Swapbar hesaplarını npm ile kurulan codex-auth üzerinden yönetir.",
+                    )),
+                    primary_button(
+                        "install-codex-auth",
+                        if installing {
+                            l("Installing…", "Kuruluyor…")
+                        } else {
+                            l("Install codex-auth", "codex-auth'u kur")
+                        },
+                        !self.busy(),
+                        self.listener(cx, |this, cx| this.install_codex_auth(cx)),
+                    ),
+                )]));
+                if let Some(e) = &self.error {
+                    col = col.child(message(e, t().danger));
+                }
+                col
+            });
         div()
             .flex()
             .flex_col()
@@ -1052,6 +1107,7 @@ impl SetupRoot {
                         .child(toggle("setup-hotkeys", p.hotkeys, |on, cx| crate::update_prefs(cx, |p| p.hotkeys = on))),
                 ),
             ]))
+            .children(codex_step)
             .into_any_element()
     }
 

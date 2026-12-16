@@ -309,12 +309,16 @@ pub struct AccountList {
 /// A field of `cswap list` that doesn't have the expected shape (a `null` pct, a
 /// missing email, a new cswap's change) reads as absent instead of failing the
 /// whole list, so the other accounts still show.
-fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     Ok(from_value_or_log(serde_json::Value::deserialize(d)?))
 }
 
 /// `lenient` per item: entries that don't fit are dropped, the rest kept.
-fn lenient_vec<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
+pub(crate) fn lenient_vec<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
     let items = Option::<Vec<serde_json::Value>>::deserialize(d)?.unwrap_or_default();
     Ok(items.into_iter().filter_map(from_value_or_log).collect())
 }

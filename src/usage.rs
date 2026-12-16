@@ -5,7 +5,9 @@
 //! line per content block repeats the same usage).
 
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeZone};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -16,11 +18,15 @@ use std::sync::{Arc, Mutex};
 use crate::attribution::{self, Attribution, Owner, Source};
 use crate::pricing::{PriceBook, Rate};
 
-const LOOKBACK_DAYS: i64 = 31;
-const CACHE_VERSION: u32 = 2;
+pub const LOOKBACK_DAYS: i64 = 90;
+const CACHE_VERSION: u32 = 5;
+const CACHE_STEM: &str = "usage-cache";
 
 /// `~/.config/swapbar`, or `%APPDATA%\Swapbar` on Windows.
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("SWAPBAR_DATA_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
     #[cfg(target_os = "windows")]
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return PathBuf::from(appdata).join("Swapbar");
@@ -80,22 +86,140 @@ pub struct Rec {
     pub cr: u64,
     pub cc: u64,
     /// 1h cache creation subset of cc
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub c1: u64,
     pub o: u64,
     /// incomplete streaming row (no cost)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub inc: bool,
+    /// working directory (project); empty when the log does not say. A cache stores it
+    /// once per run of records ([`packed`]); older caches have it on every record.
+    #[serde(default, skip_serializing)]
+    pub p: Arc<str>,
+    /// hash of the session id; 0 when the log has none. Stored like `p`.
+    #[serde(default, skip_serializing)]
+    pub sid: u64,
     /// account the usage counts for; worked out on every scan, not cached
     #[serde(skip)]
     pub owner: Owner,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A file's records as a cache stores them: the project path and the session id once per
+/// run of records that share them (a log has one session and seldom more than one
+/// project), not on every record.
+pub(crate) mod packed {
+    use super::Rec;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    #[derive(Serialize)]
+    struct Out<'a> {
+        p: Vec<(usize, &'a str)>,
+        s: Vec<(usize, u64)>,
+        r: &'a [Rec],
+    }
+
+    #[derive(Deserialize)]
+    struct In {
+        #[serde(default)]
+        p: Vec<(usize, Arc<str>)>,
+        #[serde(default)]
+        s: Vec<(usize, u64)>,
+        r: Vec<Rec>,
+    }
+
+    /// (index of the first record, value) wherever the value changes.
+    fn runs<T: PartialEq + Copy>(vals: impl Iterator<Item = T>) -> Vec<(usize, T)> {
+        let mut out: Vec<(usize, T)> = Vec::new();
+        for (i, v) in vals.enumerate() {
+            if out.last().is_none_or(|(_, last)| *last != v) {
+                out.push((i, v));
+            }
+        }
+        out
+    }
+
+    /// Gives each record the value of the run it falls in.
+    fn spread<T>(recs: &mut [Rec], runs: &[(usize, T)], set: impl Fn(&mut Rec, &T)) {
+        for (n, (start, v)) in runs.iter().enumerate() {
+            let end = runs
+                .get(n + 1)
+                .map_or(recs.len(), |(e, _)| *e)
+                .min(recs.len());
+            for rec in &mut recs[(*start).min(end)..end] {
+                set(rec, v);
+            }
+        }
+    }
+
+    pub fn serialize<S: Serializer>(recs: &[Rec], s: S) -> Result<S::Ok, S::Error> {
+        Out {
+            p: runs(recs.iter().map(|r| &*r.p)),
+            s: runs(recs.iter().map(|r| r.sid)),
+            r: recs,
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Rec>, D::Error> {
+        let In { p, s, mut r } = In::deserialize(d)?;
+        spread(&mut r, &p, |rec, v| rec.p = v.clone());
+        spread(&mut r, &s, |rec, v| rec.sid = *v);
+        Ok(r)
+    }
+}
+
+/// `<stem>-v<version>.json` in `dir`. Each cache version has a file of its own, so two
+/// Swapbar versions on one machine (an installed release and a newer build) never wipe
+/// each other's cache.
+pub(crate) fn cache_file(dir: &Path, stem: &str, version: u32) -> PathBuf {
+    dir.join(format!("{stem}-v{version}.json"))
+}
+
+/// The caches older versions left, newest first: `<stem>-v<n>.json` below `version`,
+/// then `<stem>.json` from before the name carried the version.
+pub(crate) fn older_cache_files(dir: &Path, stem: &str, version: u32) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = (1..version)
+        .rev()
+        .map(|v| cache_file(dir, stem, v))
+        .collect();
+    out.push(dir.join(format!("{stem}.json")));
+    out
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// Writes through a temporary file, so a reader never sees half a file.
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) {
+    let _ = fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
+    if let Ok(text) = serde_json::to_string(value) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, text).is_ok() {
+            let _ = fs::rename(tmp, path);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct FileEntry {
+pub(crate) struct FileEntry {
     size: u64,
     mtime: i64,
     offset: u64,
+    #[serde(with = "packed")]
     recs: Vec<Rec>,
+    /// where the file was last seen; used once the file is gone
+    #[serde(default)]
+    source: Source,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -104,37 +228,65 @@ struct Cache {
     files: BTreeMap<String, FileEntry>,
 }
 
+/// An entry as caches up to version 4 wrote it, with every record whole.
+#[derive(Deserialize)]
+struct OldEntry {
+    #[serde(default)]
+    recs: Vec<Rec>,
+    #[serde(default)]
+    source: Source,
+}
+
+#[derive(Deserialize)]
+struct OldCache {
+    files: BTreeMap<String, OldEntry>,
+}
+
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
 impl Cache {
-    fn path() -> PathBuf {
-        data_dir().join("usage-cache.json")
-    }
-    fn load() -> Cache {
-        let Ok(text) = fs::read_to_string(Self::path()) else {
-            return Cache {
-                version: CACHE_VERSION,
-                ..Default::default()
-            };
-        };
-        match serde_json::from_str::<Cache>(&text) {
-            Ok(c) if c.version == CACHE_VERSION => c,
+    fn load_in(dir: &Path) -> Cache {
+        match read_json::<Cache>(&cache_file(dir, CACHE_STEM, CACHE_VERSION)) {
+            Some(c) if c.version == CACHE_VERSION => c,
             _ => Cache {
                 version: CACHE_VERSION,
-                ..Default::default()
+                files: vanished_history(dir),
             },
         }
     }
-    fn save(&self) {
-        let path = Self::path();
-        let _ = fs::create_dir_all(path.parent().unwrap());
-        if let Ok(text) = serde_json::to_string(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, text).is_ok() {
-                let _ = fs::rename(tmp, path);
+    fn save_in(&self, dir: &Path) {
+        write_json(&cache_file(dir, CACHE_STEM, CACHE_VERSION), self);
+    }
+}
+
+/// The records of logs that are gone, from the caches older versions left: a new cache
+/// version starts from the logs on disk, and these are the history it can't read there.
+/// Older caches are only read; an older Swapbar may still be using them.
+fn vanished_history(dir: &Path) -> BTreeMap<String, FileEntry> {
+    let mut out = BTreeMap::new();
+    for path in older_cache_files(dir, CACHE_STEM, CACHE_VERSION) {
+        let files = read_json::<Cache>(&path).map(|c| c.files).or_else(|| {
+            read_json::<OldCache>(&path).map(|c| {
+                c.files
+                    .into_iter()
+                    .map(|(k, e)| {
+                        let entry = FileEntry {
+                            recs: e.recs,
+                            source: e.source,
+                            ..Default::default()
+                        };
+                        (k, entry)
+                    })
+                    .collect()
+            })
+        });
+        for (k, e) in files.into_iter().flatten() {
+            if !Path::new(&k).exists() {
+                out.entry(k).or_insert(e);
             }
         }
     }
+    out
 }
 
 // ---- JSONL row shape ----------------------------------------------------
@@ -148,6 +300,9 @@ struct Row<'a> {
     request_id: Option<&'a str>,
     #[serde(rename = "sessionId")]
     session_id: Option<&'a str>,
+    /// Owned when escaped, as every Windows path is.
+    #[serde(borrow)]
+    cwd: Option<Cow<'a, str>>,
     message: Option<Msg<'a>>,
 }
 
@@ -179,11 +334,45 @@ struct CacheCreation {
     ephemeral_1h_input_tokens: u64,
 }
 
-fn hash_key(a: &str, b: &str) -> u64 {
+pub(crate) fn hash_key(a: &str, b: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     a.hash(&mut h);
     b.hash(&mut h);
     h.finish()
+}
+
+/// Last path component of a project directory (either separator).
+pub fn project_name(p: &str) -> &str {
+    p.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+}
+
+/// A file seen in this walk takes its current source; a vanished file keeps
+/// the one stored when it was last seen.
+fn source_of<'a>(
+    sources: &'a HashMap<String, Source>,
+    path: &str,
+    entry: &'a FileEntry,
+) -> &'a Source {
+    sources.get(path).unwrap_or(&entry.source)
+}
+
+/// Drops cache entries for files no longer seen, but keeps their records
+/// that are still inside the lookback window (`t >= min_ts`).
+pub(crate) fn retain_entries(
+    files: &mut BTreeMap<String, FileEntry>,
+    seen: &HashSet<String>,
+    min_ts: i64,
+) {
+    files.retain(|k, e| {
+        if seen.contains(k) {
+            return true;
+        }
+        e.recs.retain(|r| r.t >= min_ts);
+        !e.recs.is_empty()
+    });
 }
 
 fn parse_line(line: &str, min_ts: i64) -> Option<Rec> {
@@ -236,6 +425,8 @@ fn parse_line(line: &str, min_ts: i64) -> Option<Rec> {
         c1,
         o: usage.output_tokens,
         inc: incomplete,
+        p: row.cwd.as_deref().unwrap_or("").into(),
+        sid: row.session_id.map(|s| hash_key(s, "")).unwrap_or(0),
         owner: Owner::Unknown,
     })
 }
@@ -279,7 +470,7 @@ fn scan_file(path: &Path, from_offset: u64, min_ts: i64) -> std::io::Result<(Vec
     Ok((recs, consumed))
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>, min_mtime: i64) {
+pub(crate) fn walk(dir: &Path, out: &mut Vec<PathBuf>, min_mtime: i64) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
@@ -305,8 +496,9 @@ pub fn collect_records() -> Vec<Rec> {
     let now = chrono::Utc::now().timestamp();
     let min_ts = now - LOOKBACK_DAYS * 86400;
     // Kept in memory between scans; disk is only read on the first scan after launch.
+    let dir = data_dir();
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_with(Cache::load);
+    let cache = guard.get_or_insert_with(|| Cache::load_in(&dir));
 
     let mut files = Vec::new();
     let mut sources: HashMap<String, Source> = HashMap::new();
@@ -336,7 +528,12 @@ pub fn collect_records() -> Vec<Rec> {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let entry = cache.files.entry(key).or_default();
+        let entry = cache.files.entry(key.clone()).or_default();
+        let current = sources.get(&key).unwrap_or(&Source::Default);
+        if entry.source != *current {
+            entry.source = current.clone();
+            changed = true;
+        }
         if entry.size == size && entry.mtime == mtime {
             continue;
         }
@@ -385,16 +582,16 @@ pub fn collect_records() -> Vec<Rec> {
         }
     }
     let before = cache.files.len();
-    cache.files.retain(|k, _| seen.contains(k));
+    retain_entries(&mut cache.files, &seen, min_ts);
     if changed || cache.files.len() != before {
-        cache.save();
+        cache.save_in(&dir);
     }
 
     // Cross-file dedup: files in sorted path order, first complete row wins.
     let mut out: Vec<Rec> = Vec::new();
     let mut index: HashMap<u64, usize> = HashMap::new();
     for (path, entry) in &cache.files {
-        let source = sources.get(path).unwrap_or(&Source::Default);
+        let source = source_of(&sources, path, entry);
         for r in &entry.recs {
             if r.t < min_ts {
                 continue;
@@ -426,6 +623,7 @@ pub enum Period {
     Today,
     Week,
     Month,
+    Quarter,
 }
 
 impl Period {
@@ -434,6 +632,7 @@ impl Period {
             Period::Today => "Bugün",
             Period::Week => "7 gün",
             Period::Month => "30 gün",
+            Period::Quarter => "90 gün",
         }
     }
     fn start(self) -> i64 {
@@ -442,6 +641,7 @@ impl Period {
             Period::Today => 0,
             Period::Week => 6,
             Period::Month => 29,
+            Period::Quarter => 89,
         };
         day_start(&Local, today - chrono::Duration::days(days_back))
     }
@@ -472,7 +672,7 @@ impl Totals {
     pub fn tokens(&self) -> u64 {
         self.input + self.cache_read + self.cache_create + self.output
     }
-    fn add(&mut self, r: &Rec, cost: Option<f64>) {
+    pub(crate) fn add(&mut self, r: &Rec, cost: Option<f64>) {
         self.input += r.i;
         self.cache_read += r.cr;
         self.cache_create += r.cc;
@@ -483,7 +683,7 @@ impl Totals {
             None => self.unpriced += 1,
         }
     }
-    fn merge(&mut self, o: &Totals) {
+    pub(crate) fn merge(&mut self, o: &Totals) {
         self.input += o.input;
         self.cache_read += o.cache_read;
         self.cache_create += o.cache_create;
@@ -632,6 +832,156 @@ mod tests {
         format!(
             r#"{{"input_tokens":{i},"cache_creation_input_tokens":{cc},"cache_read_input_tokens":{cr},"output_tokens":{o}}}"#
         )
+    }
+
+    fn entry_with_times(ts: &[i64]) -> FileEntry {
+        FileEntry {
+            recs: ts
+                .iter()
+                .map(|&t| rec(t, "m", Owner::Unknown, 1, 1))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn assistant_row_carries_cwd_and_session() {
+        let line = r#"{"type":"assistant","timestamp":"2026-12-14T10:00:00Z","requestId":"r1","sessionId":"s1","cwd":"/Users/a/code/swapbar","message":{"id":"m1","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}}"#;
+        let r = parse_line(line, 0).unwrap();
+        assert_eq!(&*r.p, "/Users/a/code/swapbar");
+        assert_ne!(r.sid, 0);
+    }
+
+    #[test]
+    fn assistant_row_reads_an_escaped_windows_cwd() {
+        let line = r#"{"type":"assistant","timestamp":"2026-12-14T10:00:00Z","requestId":"r1","sessionId":"s1","cwd":"C:\\Users\\a\\swapbar","message":{"id":"m1","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}}"#;
+        let r = parse_line(line, 0).unwrap();
+        assert_eq!(&*r.p, "C:\\Users\\a\\swapbar");
+    }
+
+    #[test]
+    fn project_name_takes_last_component() {
+        assert_eq!(project_name("/Users/a/code/swapbar"), "swapbar");
+        assert_eq!(project_name("C:\\Users\\a\\swapbar\\"), "swapbar");
+        assert_eq!(project_name(""), "");
+    }
+
+    #[test]
+    fn vanished_file_keeps_its_stored_source() {
+        let mut e = entry_with_times(&[5_000]);
+        e.source = Source::Session(7);
+        let mut sources = HashMap::new();
+        assert_eq!(source_of(&sources, "f", &e), &Source::Session(7));
+        sources.insert("f".to_string(), Source::Profile(None));
+        assert_eq!(source_of(&sources, "f", &e), &Source::Profile(None));
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("swapbar-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn rec_at(p: &str, sid: u64, k: u64) -> Rec {
+        Rec {
+            k,
+            p: p.into(),
+            sid,
+            ..rec(1_000, "m", Owner::Unknown, 1, 1)
+        }
+    }
+
+    #[test]
+    fn cache_stores_project_and_session_once_per_run() {
+        let e = FileEntry {
+            recs: vec![
+                rec_at("/w/alpha", 7, 1),
+                rec_at("/w/alpha", 7, 2),
+                rec_at("/w/beta", 7, 3),
+                rec_at("/w/alpha", 8, 4),
+            ],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(json.matches("/w/alpha").count(), 2, "{json}");
+        assert_eq!(json.matches("/w/beta").count(), 1);
+        // zero and false fields are left out
+        assert!(
+            !json.contains("\"inc\"") && !json.contains("\"c1\""),
+            "{json}"
+        );
+        let back: FileEntry = serde_json::from_str(&json).unwrap();
+        let got: Vec<(&str, u64)> = back.recs.iter().map(|r| (&*r.p, r.sid)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("/w/alpha", 7),
+                ("/w/alpha", 7),
+                ("/w/beta", 7),
+                ("/w/alpha", 8)
+            ]
+        );
+    }
+
+    #[test]
+    fn cache_file_is_named_by_version() {
+        let dir = temp_dir("cache-name");
+        let mut c = Cache::load_in(&dir);
+        c.files.insert("f".into(), entry_with_times(&[5]));
+        c.save_in(&dir);
+        assert!(dir.join("usage-cache-v5.json").is_file());
+        assert!(!dir.join("usage-cache.json").exists());
+        assert_eq!(Cache::load_in(&dir).files["f"].recs.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_version_keeps_the_history_of_vanished_logs_from_an_old_cache() {
+        let dir = temp_dir("cache-migrate");
+        let live = dir.join("live.jsonl");
+        fs::write(&live, "").unwrap();
+        let gone = dir.join("gone.jsonl");
+        // version 4 under the old name, with project and session on each record
+        let rec4 = r#"{"k":1,"t":5000,"m":"m","i":1,"cr":0,"cc":0,"c1":0,"o":1,"inc":false,"p":"/w/old","sid":9}"#;
+        let old = format!(
+            r#"{{"version":4,"files":{{{gone:?}:{{"size":1,"mtime":1,"offset":1,"recs":[{rec4}],"source":{{"Session":7}}}},{live:?}:{{"size":1,"mtime":1,"offset":1,"recs":[{rec4}]}}}}}}"#,
+            gone = gone.to_string_lossy(),
+            live = live.to_string_lossy(),
+        );
+        fs::write(dir.join("usage-cache.json"), &old).unwrap();
+        let c = Cache::load_in(&dir);
+        assert_eq!(c.version, CACHE_VERSION);
+        // the live log is read again from disk; the vanished one keeps its records
+        assert_eq!(c.files.len(), 1);
+        let e = &c.files[&*gone.to_string_lossy()];
+        assert_eq!((&*e.recs[0].p, e.recs[0].sid), ("/w/old", 9));
+        assert_eq!(e.source, Source::Session(7));
+        c.save_in(&dir);
+        // the old file is left for the version that still uses it
+        assert_eq!(
+            fs::read_to_string(dir.join("usage-cache.json")).unwrap(),
+            old
+        );
+        // version 2 had neither project nor source
+        let v2 = format!(
+            r#"{{"version":2,"files":{{{gone:?}:{{"size":1,"mtime":1,"offset":1,"recs":[{{"k":1,"t":5000,"m":"m","i":1,"cr":0,"cc":0,"c1":0,"o":1}}]}}}}}}"#,
+            gone = gone.to_string_lossy(),
+        );
+        fs::remove_file(dir.join("usage-cache-v5.json")).unwrap();
+        fs::write(dir.join("usage-cache.json"), v2).unwrap();
+        assert_eq!(Cache::load_in(&dir).files.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vanished_file_keeps_records_until_lookback() {
+        let mut files = BTreeMap::new();
+        files.insert("gone.jsonl".into(), entry_with_times(&[100, 5_000]));
+        files.insert("old.jsonl".into(), entry_with_times(&[100]));
+        retain_entries(&mut files, &HashSet::new(), 1_000);
+        assert_eq!(files["gone.jsonl"].recs.len(), 1);
+        assert!(!files.contains_key("old.jsonl"));
     }
 
     #[test]
@@ -827,6 +1177,8 @@ mod tests {
             c1: 0,
             o,
             inc: false,
+            p: "".into(),
+            sid: 0,
             owner,
         }
     }

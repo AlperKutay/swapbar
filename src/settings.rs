@@ -134,6 +134,14 @@ pub struct Prefs {
     /// Answer Claude Code's "This session belongs to another account" question ahead of
     /// time for every pair of cswap's accounts, so open sessions go on after a switch.
     pub keep_sessions: bool,
+    /// The popover tab last shown.
+    pub tab: crate::Product,
+    /// Ask OpenAI's servers for Codex quota (`codex-auth --api`) instead of the local logs.
+    pub codex_server_quota: bool,
+    /// Show the active Codex account's quota in the tray title too.
+    pub codex_in_title: bool,
+    /// Codex `account_key`s hidden from the popover.
+    pub hidden_codex_accounts: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -164,6 +172,10 @@ impl Default for Prefs {
             rc_reconnect: false,
             rc_reconnect_off: Vec::new(),
             keep_sessions: false,
+            tab: crate::Product::Claude,
+            codex_server_quota: false,
+            codex_in_title: false,
+            hidden_codex_accounts: Vec::new(),
         }
     }
 }

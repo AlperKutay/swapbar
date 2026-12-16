@@ -353,6 +353,8 @@ mod tests {
             c1: 0,
             o: 0,
             inc: false,
+            p: "".into(),
+            sid: 0,
             owner: Owner::Account(1, email.into()),
         }
     }

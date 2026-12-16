@@ -35,6 +35,9 @@ Swapbar shows the 5h, 7d and per-model (Fable) quotas of every cswap account at 
 - **Switch suggestion.** When the current account's tightest window drops to the low-quota level (15% left by default), a banner names the account with the most room and switches to it in one click. That account is also marked **suggested** in the list.
 - **Notifications.** A notification when the current account runs low, with a **Switch** button for the best other account, another when a depleted account's quota resets, and a warning 3 days before an account's saved login expires (claude-swap 0.27+), with **Sign in again** on its row.
 - **Why usage is missing.** When cswap can't fetch an account's usage, the row says why and when it tries again: "couldn't fetch usage: rate limited · retrying at 14:32" (claude-swap 0.27+).
+- **Codex accounts.** With [codex-auth](https://github.com/Loongphy/codex-auth) installed (`npm install -g @loongphy/codex-auth`, or **Install** in the Codex tab), a **Claude / Codex** control tops the popover and the Codex tab lists your Codex accounts with their 5h and weekly quota. Click one to switch. A switch never restarts Codex's background service, so running sessions aren't cut off; restart Codex when Swapbar says so to use the new account. Without codex-auth and without Codex logs there is no tab control; the rest of the popover stays as it was, apart from the **Usage** item in the footer and **Details ›** in the Usage header. Notifications and the number beside the menu bar icon can cover Codex too (Settings › Menu Bar, System Tray on Windows, › **Also show Codex quota**); on Windows the tray icon keeps showing Claude's number and the Codex quota goes in its tooltip.
+- **Codex quota source.** By default Swapbar reads Codex quota from codex-auth's last snapshot and Codex's own logs, and asks OpenAI for nothing. Turning on **Get Codex quota from OpenAI's servers** (Settings › Accounts › Codex) makes it always current and includes other machines, but sends your ChatGPT sign-in token to OpenAI, which codex-auth warns may break OpenAI's terms. Off by default.
+- **Usage details.** **Details ›** in the popover's Usage header (or **Usage** in its footer, or the tray icon's menu on Windows) opens a window with cost at API prices, tokens, requests and cache share for Today, 7, 30 or 90 days, for Claude or Codex, filtered by account and project: daily cost by account, per model, per account, per project, a weekday and hour heatmap and the token split. Swapbar keeps 90 days of usage for it.
 - **Remote Control after a switch (experimental).** Claude Code stops a session's Remote Control when the account changes. With Settings › Auto-switch › **Bring Remote Control back** on, Swapbar types `/remote-control` into the sessions that lost it; each comes back as a new session under the new account. It works for sessions in Terminal on macOS and in a console on Windows, never types into a dialog, and can be turned off per account. Off by default.
 - **Global shortcuts.** `⌃⌥S` opens Swapbar from any app; `⌃⌥⇧S` switches to the account with the most quota left. No Accessibility permission needed.
 - **Update check.** Swapbar checks GitHub for a new release at launch and every 6 hours and shows a **Download** banner when one is out. It checks PyPI for a new claude-swap too, and **Update** runs `cswap upgrade`.
@@ -55,14 +58,14 @@ Open **Settings…** from the popover. Preferences are stored in `~/.config/swap
   </tr>
   <tr>
     <td><b>General:</b> theme (System / Light / Dark), language (System / English / Türkçe), launch at login (LaunchAgent), refresh intervals, show or hide the usage section.</td>
-    <td><b>Menu Bar:</b> percentage mode (remaining / used), title next to the icon (icon only / 5h / 5h · 7d), 7-day window, per-model limits, reset times.</td>
+    <td><b>Menu Bar</b> (System Tray on Windows): percentage mode (remaining / used), title next to the icon (icon only / 5h / 5h · 7d), 7-day window, per-model limits, reset times; with Codex available, <b>Also show Codex quota</b>.</td>
   </tr>
   <tr>
     <td><img src="docs/screenshots/settings-accounts.png" alt="Accounts settings"></td>
     <td><img src="docs/screenshots/settings-auto.png" alt="Auto-switch settings"></td>
   </tr>
   <tr>
-    <td><b>Accounts:</b> add an account, rename (<code>cswap alias</code>), reorder (<code>cswap swap</code>), sign a broken login in again, remove; show or hide each account in the menu, include it in auto-rotation (<code>cswap enable/disable</code>).</td>
+    <td><b>Accounts:</b> add an account, rename (<code>cswap alias</code>), reorder (<code>cswap swap</code>), sign a broken login in again, remove; show or hide each account in the menu, include it in auto-rotation (<code>cswap enable/disable</code>). With Codex available, a Claude / Codex tab control on top shows your Codex accounts (<code>codex-auth</code>): rename, remove, add, and the toggle for getting Codex quota from OpenAI's servers.</td>
     <td><b>Auto-switch:</b> cswap's <code>autoswitch.*</code> settings (<code>cswap config set</code>), reset to defaults. These only take effect while <code>cswap auto</code> is running.</td>
   </tr>
 </table>
@@ -135,7 +138,7 @@ python scripts/ico.py                  # assets\AppIcon.ico from AppIcon.icns (n
 | Tokens and cost | `~/.claude/projects/**/*.jsonl`, plus `CLAUDE_CONFIG_DIR`, `~/.claude-*` profiles and cswap session directories. Entries are deduplicated by `message.id:requestId` and rescanned incrementally every 2 minutes. |
 | Prices | Built-in table with a [models.dev](https://models.dev/api.json) overlay (cached for 24 hours). 1h cache write = 2× input, 5m cache write = 1.25× input. |
 
-Caches live in `~/.config/swapbar/` (`usage-cache.json`, `model-rates.json`).
+Caches live in `~/.config/swapbar/` (`usage-cache-v5.json`, `codex-usage-cache-v2.json`, `model-rates-v2.json`; on Windows `%APPDATA%\Swapbar\`). Each cache version has a file of its own, so two Swapbar versions on one machine never wipe each other's, and a new version keeps the history of logs that are gone.
 
 Cost figures are estimates at API list prices, not your subscription bill.
 

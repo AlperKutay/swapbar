@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Local, Utc};
 
+use crate::codex;
 use crate::cswap::{Account, AccountList, Window};
 use crate::settings::Prefs;
 
@@ -16,6 +17,16 @@ const MIN_GAIN: f64 = 10.0;
 /// A window counts as reset when its used percentage falls by at least this much
 /// between two polls.
 const RESET_DROP: f64 = 30.0;
+
+/// The used percentage went from under the low-quota level to at or over it.
+fn low_crossed(prev: f64, used: f64, low_used: f64) -> bool {
+    prev < low_used && used >= low_used
+}
+
+/// A window that had run low dropped back by at least `RESET_DROP` points.
+fn reset_crossed(prev: f64, used: f64, low_used: f64) -> bool {
+    prev >= low_used && used <= prev - RESET_DROP
+}
 
 /// A window turns from green to yellow this many points above the low-quota level.
 const WARN_MARGIN: f64 = 25.0;
@@ -210,7 +221,7 @@ impl Watch {
                 let Some(&prev) = self.last.get(&key) else {
                     continue;
                 };
-                if acc.active && prefs.notify_low && prev < low_used && w.pct >= low_used {
+                if acc.active && prefs.notify_low && low_crossed(prev, w.pct, low_used) {
                     events.push(Event::Low {
                         email: acc.email.clone(),
                         window,
@@ -221,8 +232,7 @@ impl Watch {
                 if prefs.notify_reset
                     && !acc.disabled
                     && !prefs.is_hidden(acc.number)
-                    && prev >= low_used
-                    && w.pct <= prev - RESET_DROP
+                    && reset_crossed(prev, w.pct, low_used)
                 {
                     events.push(Event::Reset {
                         number: acc.number,
@@ -300,6 +310,117 @@ impl Watch {
                 suggestion: switch_target(list, prefs, headroom(acc).unwrap_or(left)),
             });
         }
+    }
+}
+
+/// What the active Codex account's quota did since the previous poll.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CodexEvent {
+    /// The active account's `window` dropped to `left` percent.
+    Low {
+        name: String,
+        window: String,
+        left: f64,
+        /// The other Codex account with the most room, and its percent left.
+        most_room: Option<(String, f64)>,
+    },
+    /// The active account's `window` had run low and has quota again.
+    Reset {
+        name: String,
+        window: String,
+        left: f64,
+    },
+}
+
+/// Percent left in the tightest Codex window of `acc`, `None` without usage.
+fn codex_headroom(acc: &codex::Account) -> Option<f64> {
+    let u = acc.usage.as_ref()?;
+    [u.primary.as_ref(), u.secondary.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|w| (100.0 - w.used_percent).clamp(0.0, 100.0))
+        .reduce(f64::min)
+}
+
+/// Same rules as [`Watch`] for the active Codex account: the first list is a baseline, a
+/// low-quota crossing notifies once per window (its reset time), a recovery notifies once.
+#[derive(Debug, Default)]
+pub struct CodexWatch {
+    /// Last used percentage per account and window (0 primary, 1 secondary).
+    last: HashMap<(String, usize), f64>,
+    /// Windows already warned about, with their `resets_at`.
+    warned: HashMap<(String, usize), Option<i64>>,
+}
+
+impl CodexWatch {
+    pub fn update(&mut self, list: &codex::AccountList, prefs: &Prefs) -> Vec<CodexEvent> {
+        let low_used = 100.0 - prefs.low_quota_pct as f64;
+        let mut events = Vec::new();
+        let mut next = HashMap::new();
+        for acc in &list.accounts {
+            let Some(u) = acc.usage.as_ref() else {
+                // keep the old readings so a missing one doesn't look like a reset later
+                for key in self.last.keys().filter(|k| k.0 == acc.account_key) {
+                    next.insert(key.clone(), self.last[key]);
+                }
+                continue;
+            };
+            let active = list.active_account_key.as_deref() == Some(acc.account_key.as_str());
+            for (i, w) in [u.primary.as_ref(), u.secondary.as_ref()]
+                .into_iter()
+                .enumerate()
+            {
+                let Some(w) = w else { continue };
+                let key = (acc.account_key.clone(), i);
+                next.insert(key.clone(), w.used_percent);
+                let Some(&prev) = self.last.get(&key) else {
+                    continue;
+                };
+                let window = w.window_minutes.map_or_else(
+                    || {
+                        if i == 0 {
+                            "5h".to_string()
+                        } else {
+                            codex::window_label(10080)
+                        }
+                    },
+                    codex::window_label,
+                );
+                let left = (100.0 - w.used_percent).clamp(0.0, 100.0);
+                if active
+                    && prefs.notify_low
+                    && low_crossed(prev, w.used_percent, low_used)
+                    && self.warned.get(&key) != Some(&w.resets_at)
+                {
+                    self.warned.insert(key.clone(), w.resets_at);
+                    let most_room = list
+                        .accounts
+                        .iter()
+                        .filter(|a| a.account_key != acc.account_key)
+                        .filter_map(|a| codex_headroom(a).map(|h| (a, h)))
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(a, h)| (a.name().to_string(), h));
+                    events.push(CodexEvent::Low {
+                        name: acc.name().to_string(),
+                        window: window.clone(),
+                        left,
+                        most_room,
+                    });
+                }
+                if reset_crossed(prev, w.used_percent, low_used) {
+                    self.warned.remove(&key);
+                    if active && prefs.notify_reset {
+                        events.push(CodexEvent::Reset {
+                            name: acc.name().to_string(),
+                            window,
+                            left,
+                        });
+                    }
+                }
+            }
+        }
+        self.last = next;
+        events
     }
 }
 
@@ -760,5 +881,104 @@ mod tests {
             ..prefs()
         };
         assert!(login_events(&Watch::default().update_at(&soon, &hidden, now)).is_empty());
+    }
+
+    fn cx_acc(key: &str, name: &str, used: f64, resets_at: i64) -> codex::Account {
+        codex::Account {
+            account_key: key.into(),
+            email: format!("{name}@example.com"),
+            alias: Some(name.into()),
+            usage: Some(codex::Usage {
+                primary: Some(codex::Window {
+                    used_percent: used,
+                    window_minutes: Some(300),
+                    resets_at: Some(resets_at),
+                    reset_passed: false,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn cx_list(active: &str, accounts: Vec<codex::Account>) -> codex::AccountList {
+        codex::AccountList {
+            active_account_key: Some(active.into()),
+            accounts,
+        }
+    }
+
+    #[test]
+    fn codex_low_fires_once_per_window_for_the_active_account() {
+        let mut w = CodexWatch::default();
+        let p = prefs();
+        let pair = |a: f64, b: f64, reset: i64| {
+            cx_list(
+                "a",
+                vec![cx_acc("a", "work", a, reset), cx_acc("b", "home", b, reset)],
+            )
+        };
+        assert!(w.update(&pair(50.0, 20.0, 1000), &p).is_empty(), "baseline");
+        // the inactive account crossing says nothing; the active one does, once
+        let events = w.update(&pair(90.0, 95.0, 1000), &p);
+        assert_eq!(
+            events,
+            [CodexEvent::Low {
+                name: "work".into(),
+                window: "5h".into(),
+                left: 10.0,
+                most_room: Some(("home".into(), 5.0)),
+            }]
+        );
+        assert!(w.update(&pair(95.0, 95.0, 1000), &p).is_empty());
+        // dipping and crossing again inside the same window stays quiet
+        assert!(w.update(&pair(80.0, 95.0, 1000), &p).is_empty());
+        assert!(w.update(&pair(90.0, 95.0, 1000), &p).is_empty());
+        // a new window (new resets_at) can warn again
+        assert!(matches!(
+            w.update(&pair(10.0, 95.0, 2000), &p)[..],
+            [CodexEvent::Reset { .. }]
+        ));
+        assert_eq!(w.update(&pair(90.0, 95.0, 2000), &p).len(), 1);
+    }
+
+    #[test]
+    fn codex_inactive_account_never_notifies_and_prefs_apply() {
+        let p = prefs();
+        let mut w = CodexWatch::default();
+        let low = |a: f64, b: f64| {
+            cx_list(
+                "a",
+                vec![cx_acc("a", "work", a, 1), cx_acc("b", "home", b, 1)],
+            )
+        };
+        w.update(&low(10.0, 10.0), &p);
+        assert!(w.update(&low(10.0, 99.0), &p).is_empty());
+        let off = Prefs {
+            notify_low: false,
+            notify_reset: false,
+            ..prefs()
+        };
+        let mut w = CodexWatch::default();
+        w.update(&low(10.0, 10.0), &off);
+        assert!(w.update(&low(99.0, 10.0), &off).is_empty());
+        assert!(w.update(&low(5.0, 10.0), &off).is_empty());
+    }
+
+    #[test]
+    fn codex_reset_fires_when_the_active_window_recovers() {
+        let p = prefs();
+        let mut w = CodexWatch::default();
+        let one = |used: f64, reset: i64| cx_list("a", vec![cx_acc("a", "work", used, reset)]);
+        w.update(&one(95.0, 1000), &p);
+        assert_eq!(
+            w.update(&one(2.0, 9000), &p),
+            [CodexEvent::Reset {
+                name: "work".into(),
+                window: "5h".into(),
+                left: 98.0,
+            }]
+        );
+        assert!(w.update(&one(3.0, 9000), &p).is_empty());
     }
 }

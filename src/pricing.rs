@@ -125,11 +125,11 @@ impl PriceBook {
     }
 
     fn cache_path() -> PathBuf {
-        crate::usage::data_dir().join("model-rates.json")
+        crate::usage::data_dir().join("model-rates-v2.json")
     }
 
     /// Load the overlay from disk, refreshing from models.dev if older than 24h.
-    /// Only the parsed Anthropic rates are cached (a few KB), not the full models.dev payload.
+    /// Only the parsed Anthropic and OpenAI rates are cached (a few KB), not the full models.dev payload.
     pub fn load_with_overlay() -> PriceBook {
         let path = Self::cache_path();
         let fresh = std::fs::metadata(&path)
@@ -187,25 +187,29 @@ fn parse_models_dev(text: &str) -> HashMap<String, Rate> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
         return map;
     };
-    let Some(models) = v
-        .get("anthropic")
-        .and_then(|a| a.get("models"))
-        .and_then(|m| m.as_object())
-    else {
-        return map;
-    };
-    for (id, m) in models {
-        let Some(cost) = m.get("cost") else { continue };
-        let f = |k: &str| cost.get(k).and_then(|x| x.as_f64());
-        let (Some(input), Some(output)) = (f("input"), f("output")) else {
+    for provider in ["anthropic", "openai"] {
+        let Some(models) = v
+            .get(provider)
+            .and_then(|a| a.get("models"))
+            .and_then(|m| m.as_object())
+        else {
             continue;
         };
-        let cache_read = f("cache_read").unwrap_or(input * 0.1);
-        let cache_write = f("cache_write").unwrap_or(input * 1.25);
-        map.insert(
-            normalize_model(id),
-            Rate::per_million(input, output, cache_read, cache_write),
-        );
+        for (id, m) in models {
+            let Some(cost) = m.get("cost") else { continue };
+            let f = |k: &str| cost.get(k).and_then(|x| x.as_f64());
+            let (Some(input), Some(output)) = (f("input"), f("output")) else {
+                continue;
+            };
+            let cache_read = f("cache_read").unwrap_or(input * 0.1);
+            // OpenAI bills cache writes as plain input.
+            let default_write = if provider == "openai" { 1.0 } else { 1.25 };
+            let cache_write = f("cache_write").unwrap_or(input * default_write);
+            map.insert(
+                normalize_model(id),
+                Rate::per_million(input, output, cache_read, cache_write),
+            );
+        }
     }
     map
 }
@@ -216,6 +220,15 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn parses_openai_models_too() {
+        let p = parse_models_dev(
+            r#"{"openai":{"models":{"gpt-6.3-astra":{"cost":{"input":2.0,"output":8.0,"cache_read":0.2}}}}}"#,
+        );
+        assert!(close(p["gpt-6.3-astra"].input, 2.0 / 1e6));
+        assert!(close(p["gpt-6.3-astra"].cache_write, 2.0 / 1e6));
     }
 
     #[test]
@@ -294,7 +307,8 @@ mod tests {
             "openai": {"models": {"gpt": {"cost": {"input": 1, "output": 1}}}}
         }"#;
         let map = parse_models_dev(json);
-        assert_eq!(map.len(), 2);
+        // the openai entry is read too
+        assert_eq!(map.len(), 3);
         let opus = map["claude-opus-9"];
         assert!(close(opus.cache_write, 3.75 / 1e6));
         // missing cache prices default to 0.1× and 1.25× input

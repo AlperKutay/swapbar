@@ -52,6 +52,7 @@ const MARGIN: f64 = 12.0;
 #[derive(Debug, Clone, Copy)]
 pub enum MenuAction {
     Open,
+    Details,
     Settings,
     Quit,
 }
@@ -334,6 +335,7 @@ fn show_menu() {
         let Ok(menu) = CreatePopupMenu() else { return };
         let items = [
             (1, l("Open Swapbar", "Swapbar'ı aç")),
+            (4, l("Usage details…", "Kullanım ayrıntıları…")),
             (2, l("Settings…", "Ayarlar…")),
             (0, ""),
             (3, l("Quit Swapbar", "Swapbar'dan çık")),
@@ -364,6 +366,7 @@ fn show_menu() {
             1 => menu_action(MenuAction::Open),
             2 => menu_action(MenuAction::Settings),
             3 => menu_action(MenuAction::Quit),
+            4 => menu_action(MenuAction::Details),
             _ => {}
         }
     }

@@ -9,7 +9,11 @@ mod advice;
 mod assets;
 mod attribution;
 mod budget;
+mod codex;
+mod codex_usage;
 mod cswap;
+mod details;
+mod details_ui;
 // The platform modules share one API; the Windows versions live in `win/`.
 #[cfg_attr(target_os = "windows", path = "win/dialog.rs")]
 mod dialog;
@@ -20,6 +24,7 @@ mod i18n;
 mod notify;
 mod onboarding;
 mod pricing;
+mod quota_history;
 mod remote;
 mod settings;
 mod settings_ui;
@@ -40,12 +45,14 @@ use gpui::{
     App, AppContext, Application, AsyncApp, Bounds, Entity, Global, Pixels, Point, WindowBounds,
     WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use i18n::l;
 use pricing::PriceBook;
+pub use quota_history::Product;
 use settings::{Prefs, TitleMode};
 use usage::{Period, Rec, Summary};
 
@@ -79,10 +86,49 @@ pub struct AppState {
     /// A newer claude-swap on PyPI, once an update check has found one.
     pub cswap_update: Option<update::CswapUpdate>,
     pub cswap_upgrading: bool,
+    /// Codex accounts from codex-auth, with the log scan's newer readings merged in.
+    pub codex: Option<codex::AccountList>,
+    pub codex_error: Option<String>,
+    pub codex_loading: bool,
+    /// The `account_key` being switched to (also while a busy Codex defers the switch).
+    pub codex_switching: Option<String>,
+    /// Bumped by every `switch_codex`; a retry loop of an older switch stops.
+    pub codex_switch_gen: u64,
+    /// A `codex::switch` process is running right now (not during the retry waits).
+    pub codex_switch_running: bool,
+    /// A refresh was asked for while one ran; run once more when it ends.
+    pub codex_refresh_pending: bool,
+    /// What the last Codex switch did; cleared when the popover opens.
+    pub codex_notice: Option<String>,
+    /// `npm install -g @loongphy/codex-auth` is running.
+    pub codex_auth_installing: bool,
+    /// codex-auth is installed.
+    pub codex_available: bool,
+    /// Codex session logs exist.
+    pub codex_logs: bool,
+    /// Kept apart from `records`, which stays Claude-only (budgets, attribution).
+    pub codex_records: Arc<Vec<Rec>>,
+    pub codex_snapshots: Arc<HashMap<String, codex_usage::RateSnapshot>>,
+    /// The active Codex account key at the last successful load; None before the first.
+    pub codex_active_seen: Option<Option<String>>,
+    /// When the active Codex account last changed (the app's start until one is seen):
+    /// log readings from before it are someone else's.
+    pub codex_active_since: i64,
+    pub codex_today: Option<Summary>,
+    pub codex_month: Option<Summary>,
 }
 
 impl AppState {
     fn new() -> Self {
+        Self::with_prefs(Prefs::load())
+    }
+
+    #[cfg(test)]
+    fn new_for_test() -> Self {
+        Self::with_prefs(Prefs::default())
+    }
+
+    fn with_prefs(prefs: Prefs) -> Self {
         AppState {
             accounts: None,
             accounts_error: None,
@@ -95,7 +141,7 @@ impl AppState {
             api_readings: Default::default(),
             usage_scanning: false,
             usage_scanned_once: false,
-            prefs: Prefs::load(),
+            prefs,
             cswap_config: None,
             config_error: None,
             config_busy: false,
@@ -104,6 +150,49 @@ impl AppState {
             update_message: None,
             cswap_update: None,
             cswap_upgrading: false,
+            codex: None,
+            codex_error: None,
+            codex_loading: false,
+            codex_switching: None,
+            codex_switch_gen: 0,
+            codex_switch_running: false,
+            codex_refresh_pending: false,
+            codex_notice: None,
+            codex_auth_installing: false,
+            codex_available: false,
+            codex_logs: false,
+            codex_records: Arc::new(Vec::new()),
+            codex_snapshots: Arc::new(HashMap::new()),
+            codex_active_seen: None,
+            codex_active_since: now_secs(),
+            codex_today: None,
+            codex_month: None,
+        }
+    }
+
+    /// The Codex tab shows when codex-auth is installed or Codex has left logs.
+    pub fn codex_shown(&self) -> bool {
+        self.codex_available || self.codex_logs
+    }
+
+    /// A name for who a usage record belongs to, for the UI.
+    pub fn owner_label(&self, o: &attribution::Owner) -> String {
+        use attribution::Owner;
+        match o {
+            Owner::Codex(id) => self
+                .codex
+                .as_ref()
+                .and_then(|l| l.accounts.iter().find(|a| a.account_id() == &**id))
+                .map(|a| a.name().to_string())
+                .unwrap_or_else(|| {
+                    // codex-auth missing or the account removed: the id's end tells them apart
+                    let n = id.chars().count();
+                    let last4: String = id.chars().skip(n.saturating_sub(4)).collect();
+                    lf!("Codex account ·{last4}", "Codex hesabı ·{last4}")
+                }),
+            Owner::Account(_, email) | Owner::Email(email) => email.to_string(),
+            Owner::Unknown => l("unknown account", "bilinmeyen hesap").to_string(),
+            Owner::Other => Owner::Other.label().to_string(),
         }
     }
 
@@ -116,6 +205,16 @@ impl AppState {
             &self.prefs,
             chrono::Local::now(),
         );
+        self.codex_today = Some(usage::summarize(
+            &self.codex_records,
+            Period::Today,
+            &self.prices,
+        ));
+        self.codex_month = Some(usage::summarize(
+            &self.codex_records,
+            Period::Month,
+            &self.prices,
+        ));
     }
 
     pub fn active_account(&self) -> Option<&cswap::Account> {
@@ -128,6 +227,7 @@ pub struct Globals {
     pub status: Rc<statusbar::StatusItem>,
     pub window: Option<WindowHandle<ui::Root>>,
     pub settings_window: Option<WindowHandle<settings_ui::SettingsRoot>>,
+    pub details_window: Option<WindowHandle<details_ui::DetailsRoot>>,
     pub setup_window: Option<WindowHandle<onboarding::SetupRoot>>,
     /// Whether the first account list has been checked for a missing setup.
     pub setup_checked: bool,
@@ -137,6 +237,7 @@ pub struct Globals {
     pub last_dismiss: Option<Instant>,
     /// Quota readings from the previous poll, for notifications.
     pub watch: advice::Watch,
+    pub codex_watch: advice::CodexWatch,
 }
 
 /// `SWAPBAR_DEBUG` log line prefixed with milliseconds since launch, for click/focus timing.
@@ -166,7 +267,7 @@ fn main() {
         let prices = PriceBook::load_with_overlay();
         let recs = usage::collect_records();
         eprintln!("{} records in {:?}", recs.len(), started.elapsed());
-        for p in [Period::Today, Period::Week, Period::Month] {
+        for p in [Period::Today, Period::Week, Period::Month, Period::Quarter] {
             let s = usage::summarize(&recs, p, &prices);
             println!(
                 "{:>7}: {} | {} tokens | {} req | {} unpriced",
@@ -251,6 +352,15 @@ fn main() {
                         .spawn(async move {
                             let _ = app.update(|cx| match action {
                                 statusbar::MenuAction::Open => open_popover(cx),
+                                statusbar::MenuAction::Details => {
+                                    let s = cx.global::<Globals>().state.read(cx);
+                                    let product = if s.codex_shown() {
+                                        s.prefs.tab
+                                    } else {
+                                        Product::Claude
+                                    };
+                                    open_details(cx, product)
+                                }
                                 statusbar::MenuAction::Settings => open_settings(cx),
                                 statusbar::MenuAction::Quit => cx.quit(),
                             });
@@ -264,11 +374,13 @@ fn main() {
                 status,
                 window: None,
                 settings_window: None,
+                details_window: None,
                 setup_window: None,
                 setup_checked: false,
                 last_toggle: None,
                 last_dismiss: None,
                 watch: advice::Watch::default(),
+                codex_watch: advice::CodexWatch::default(),
             });
 
             notify::init(Box::new({
@@ -310,6 +422,11 @@ fn main() {
 
             if std::env::var("SWAPBAR_SETTINGS").is_ok() {
                 open_settings(cx);
+            }
+            match std::env::var("SWAPBAR_DETAILS").as_deref() {
+                Ok("codex") => open_details(cx, Product::Codex),
+                Ok(_) => open_details(cx, Product::Claude),
+                Err(_) => {}
             }
             match std::env::var("SWAPBAR_SETUP").as_deref() {
                 Ok("add") => onboarding::open(cx, onboarding::Entry::AddAccount),
@@ -430,6 +547,7 @@ pub fn reload_accounts(cx: &mut App, auto_switch: bool) {
         s.accounts_loading = true;
         cx.notify();
     });
+    refresh_codex(cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
         let (seen, switched, result) = cx
             .background_executor()
@@ -454,6 +572,12 @@ pub fn reload_accounts(cx: &mut App, auto_switch: bool) {
             debug_log(format_args!("auto-switch failed: {e}"));
             None
         });
+        if let Ok(list) = &result {
+            let samples = claude_samples(list, now_secs());
+            cx.background_executor()
+                .spawn(async move { quota_history::record(&samples) })
+                .detach();
+        }
         let _ = state.update(cx, |s, cx| {
             s.accounts_loading = false;
             match result {
@@ -885,6 +1009,54 @@ fn notify_quota_changes(cx: &mut App) {
     }
 }
 
+/// Post notifications for the active Codex account's quota changes since the previous poll.
+fn notify_codex_changes(cx: &mut App) {
+    let state = cx.global::<Globals>().state.read(cx);
+    let Some(list) = state.codex.clone() else {
+        return;
+    };
+    let prefs = state.prefs.clone();
+    let events = cx.global_mut::<Globals>().codex_watch.update(&list, &prefs);
+    for e in events {
+        match e {
+            advice::CodexEvent::Low {
+                name,
+                window,
+                left,
+                most_room,
+            } => {
+                let title = lf!(
+                    "Codex · {window} quota low: {left:.0}% left",
+                    "Codex · {window} kotası azaldı: %{left:.0} kaldı"
+                );
+                let mut body = lf!("{name} is running out.", "{name} tükenmek üzere.");
+                if let Some((other, pct)) = most_room {
+                    body.push(' ');
+                    body.push_str(&lf!(
+                        "Most room: {other} ({pct:.0}% left).",
+                        "En çok kota: {other} (%{pct:.0} kaldı)."
+                    ));
+                }
+                notify::post(&format!("codex-low-{window}"), &title, &body, None);
+            }
+            advice::CodexEvent::Reset { name, window, left } => {
+                notify::post(
+                    &format!("codex-reset-{window}"),
+                    l(
+                        "Codex · Quota available again",
+                        "Codex · Kota yeniden kullanılabilir",
+                    ),
+                    &lf!(
+                        "{name}: the {window} window reset, {left:.0}% left.",
+                        "{name}: {window} penceresi sıfırlandı, %{left:.0} kaldı."
+                    ),
+                    None,
+                );
+            }
+        }
+    }
+}
+
 /// Switch to the account with the most quota left (the global shortcut).
 pub fn switch_to_best(cx: &mut App) {
     let state = cx.global::<Globals>().state.read(cx);
@@ -1080,6 +1252,387 @@ fn notify_switched(cx: &App, number: u32, auto: bool) {
     notify::post("switched", &title, &body, None);
 }
 
+fn now_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Reset times jitter between polls (Claude's ISO string, Codex's clock); the history
+/// dedupes and counts a run-out once per window by reset time, so it gets the minute.
+fn round_to_minute(t: i64) -> i64 {
+    t.div_euclid(60) * 60
+}
+
+/// The 5h window of every Claude account (key = email) as quota-history samples.
+fn claude_samples(list: &cswap::AccountList, now: i64) -> Vec<quota_history::Sample> {
+    list.accounts
+        .iter()
+        .filter_map(|a| {
+            let w = a.usage.as_ref()?.five_hour.as_ref()?;
+            let reset = chrono::DateTime::parse_from_rfc3339(w.resets_at.as_deref()?).ok()?;
+            Some(quota_history::Sample {
+                product: Product::Claude,
+                account: a.email.clone(),
+                used: w.pct,
+                resets_at: round_to_minute(reset.timestamp()),
+                t: now,
+            })
+        })
+        .collect()
+}
+
+/// The 5h window (`window_minutes == 300`) of every Codex account (key = `account_key`).
+fn codex_samples(list: &codex::AccountList, now: i64) -> Vec<quota_history::Sample> {
+    list.accounts
+        .iter()
+        .filter_map(|a| {
+            let w = a.usage.as_ref()?.primary.as_ref()?;
+            if w.window_minutes != Some(300) || w.reset_passed {
+                return None;
+            }
+            Some(quota_history::Sample {
+                product: Product::Codex,
+                account: a.account_key.clone(),
+                used: w.used_percent,
+                resets_at: round_to_minute(w.resets_at?),
+                t: now,
+            })
+        })
+        .collect()
+}
+
+/// Reload the Codex accounts off the UI thread, merge in the log scan's readings and
+/// note the 5h windows in the quota history.
+pub fn refresh_codex(cx: &mut App) {
+    let state = cx.global::<Globals>().state.clone();
+    let s = state.read(cx);
+    if s.codex_loading {
+        // the running one may predate what changed (a switch): go again when it ends
+        state.update(cx, |s, _| s.codex_refresh_pending = true);
+        return;
+    }
+    let server = s.prefs.codex_server_quota;
+    let snaps = s.codex_snapshots.clone();
+    let seen = s.codex_active_seen.clone();
+    let since = s.codex_active_since;
+    state.update(cx, |s, cx| {
+        s.codex_loading = true;
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let (available, logs, result) = cx
+            .background_executor()
+            .spawn(async move {
+                let available = codex::available();
+                let logs = codex_usage::logs_present();
+                let result = if available {
+                    codex::list(server).map(|mut list| {
+                        let now = now_secs();
+                        let active = list.active_account_key.clone();
+                        let since =
+                            codex::active_since(seen.as_ref(), active.as_deref(), since, now);
+                        codex::merge_snapshots(&mut list, &snaps, now, since);
+                        quota_history::record(&codex_samples(&list, now));
+                        (list, active, since)
+                    })
+                } else {
+                    Err(String::new())
+                };
+                (available, logs, result)
+            })
+            .await;
+        let again = state
+            .update(cx, |s, cx| {
+                s.codex_loading = false;
+                s.codex_available = available;
+                s.codex_logs = logs;
+                match result {
+                    Ok((list, active, since)) => {
+                        s.codex = Some(list);
+                        s.codex_active_seen = Some(active);
+                        s.codex_active_since = since;
+                        s.codex_error = None;
+                    }
+                    // not installed is no error: the tab just stays away
+                    Err(_) if !available => {
+                        s.codex = None;
+                        s.codex_error = None;
+                    }
+                    Err(e) => s.codex_error = Some(e),
+                }
+                cx.notify();
+                std::mem::take(&mut s.codex_refresh_pending)
+            })
+            .unwrap_or(false);
+        // the title may carry the current Codex account's quota
+        let _ = cx.update(update_title);
+        let _ = cx.update(notify_codex_changes);
+        if again {
+            let _ = cx.update(refresh_codex);
+        }
+    })
+    .detach();
+}
+
+fn codex_account(cx: &App, key: &str) -> Option<codex::Account> {
+    let state = cx.global::<Globals>().state.read(cx);
+    state
+        .codex
+        .as_ref()?
+        .accounts
+        .iter()
+        .find(|a| a.account_key == key)
+        .cloned()
+}
+
+/// Run a codex-auth command in the background. Success runs `on_success` and reloads the
+/// Codex accounts; a failure shows in the Codex error line until the next reload.
+fn codex_command(
+    cx: &mut App,
+    f: impl FnOnce() -> Result<(), String> + Send + 'static,
+    on_success: impl FnOnce(&mut App) + 'static,
+) {
+    let state = cx.global::<Globals>().state.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = cx.background_executor().spawn(async move { f() }).await;
+        let _ = cx.update(|cx| match result {
+            Ok(()) => {
+                on_success(cx);
+                refresh_codex(cx);
+            }
+            Err(e) => state.update(cx, |s, cx| {
+                s.codex_error = Some(e);
+                cx.notify();
+            }),
+        });
+    })
+    .detach();
+}
+
+pub fn rename_codex_account(cx: &mut App, key: String) {
+    let Some(acc) = codex_account(cx, &key) else {
+        return;
+    };
+    let current = acc.alias.clone().unwrap_or_default();
+    let alert = dialog::Alert::confirm(
+        lf!("Name for {}", "{} için ad", acc.email),
+        l(
+            "A short alias shows in place of the email. Leave empty to remove it.",
+            "Kısa bir takma ad e-postanın yerine görünür. Kaldırmak için boş bırak.",
+        ),
+        l("Save", "Kaydet"),
+    )
+    .with_input(current.clone(), l("work, personal…", "iş, kişisel…"));
+    dialog::ask(cx, alert, move |answer, cx| {
+        let Some(alias) = answer else { return };
+        let alias = alias.trim().to_string();
+        if alias == current {
+            return;
+        }
+        codex_command(
+            cx,
+            move || codex::set_alias(&key, (!alias.is_empty()).then_some(alias.as_str())),
+            |_| {},
+        );
+    });
+}
+
+pub fn remove_codex_account(cx: &mut App, key: String) {
+    let Some(acc) = codex_account(cx, &key) else {
+        return;
+    };
+    let alert = dialog::Alert::confirm(
+        lf!("Remove {}?", "{} kaldırılsın mı?", acc.email),
+        l(
+            "codex-auth forgets this account and the login it saved. You can add the account again later.",
+            "codex-auth bu hesabı ve kaydettiği girişi unutur. Hesabı daha sonra yeniden ekleyebilirsin.",
+        ),
+        l("Remove", "Kaldır"),
+    )
+    .destructive();
+    dialog::ask(cx, alert, move |answer, cx| {
+        if answer.is_none() {
+            return;
+        }
+        let k = key.clone();
+        codex_command(
+            cx,
+            move || codex::remove(&k),
+            move |cx| {
+                let hidden = &cx
+                    .global::<Globals>()
+                    .state
+                    .read(cx)
+                    .prefs
+                    .hidden_codex_accounts;
+                if hidden.contains(&key) {
+                    update_prefs(cx, |p| p.hidden_codex_accounts.retain(|h| *h != key));
+                }
+            },
+        );
+    });
+}
+
+/// Sign a Codex account in with `codex-auth login` in a terminal, then reload the list
+/// (on macOS at once, since Terminal can't be waited for; the periodic reload follows up).
+pub fn add_codex_account(cx: &mut App) {
+    codex_command(cx, codex::login_in_terminal, |_| {});
+}
+
+pub fn set_codex_hidden(cx: &mut App, key: String, hidden: bool) {
+    update_prefs(cx, |p| {
+        p.hidden_codex_accounts.retain(|h| *h != key);
+        if hidden {
+            p.hidden_codex_accounts.push(key);
+        }
+    });
+}
+
+/// Where Codex quota comes from; the list is read again at once.
+pub fn set_codex_server_quota(on: bool, cx: &mut App) {
+    update_prefs(cx, |p| p.codex_server_quota = on);
+    refresh_codex(cx);
+}
+
+const CODEX_RETRY_EVERY: Duration = Duration::from_secs(15);
+const CODEX_RETRY_FOR: Duration = Duration::from_secs(10 * 60);
+
+fn codex_switch_notice(outcome: &codex::DaemonOutcome) -> String {
+    match outcome {
+        codex::DaemonOutcome::Reloaded => l(
+            "Codex now uses this account.",
+            "Codex artık bu hesabı kullanıyor.",
+        ),
+        codex::DaemonOutcome::Other => l(
+            "Restart Codex to use this account.",
+            "Bu hesabı kullanmak için Codex'i yeniden başlat.",
+        ),
+        codex::DaemonOutcome::Deferred => l(
+            "Codex is busy; switching when it finishes…",
+            "Codex meşgul; iş bitince geçilecek…",
+        ),
+    }
+    .to_string()
+}
+
+/// What a retry loop does after a `codex::switch` call.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Step {
+    /// The user switched again meanwhile: this switch no longer counts.
+    Superseded,
+    /// Landed or failed: nothing to retry.
+    Done,
+    /// Codex is busy: look again later.
+    Wait,
+    /// Codex stayed busy for the whole window.
+    GiveUp,
+}
+
+fn retry_step(
+    outcome: &Result<codex::DaemonOutcome, String>,
+    gen_now: u64,
+    gen_mine: u64,
+    elapsed: Duration,
+) -> Step {
+    if gen_now != gen_mine {
+        Step::Superseded
+    } else if !matches!(outcome, Ok(codex::DaemonOutcome::Deferred)) {
+        Step::Done
+    } else if elapsed >= CODEX_RETRY_FOR {
+        Step::GiveUp
+    } else {
+        Step::Wait
+    }
+}
+
+/// Switch Codex to `account_key`. A busy Codex defers the daemon's reload, so the switch
+/// is retried every 15 s for up to 10 minutes, until it lands or the user picks another.
+/// Refused while a switch process runs, as `switch_account` is while `switching` is set.
+pub fn switch_codex(cx: &mut App, account_key: String) {
+    let state = cx.global::<Globals>().state.clone();
+    if state.read(cx).codex_switch_running {
+        return;
+    }
+    let gen_mine = state.update(cx, |s, cx| {
+        s.codex_switch_gen += 1;
+        s.codex_switch_running = true;
+        s.codex_switching = Some(account_key.clone());
+        s.codex_notice = None;
+        cx.notify();
+        s.codex_switch_gen
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let started = Instant::now();
+        let mut first = true;
+        loop {
+            if !first {
+                // claim the process slot, unless the user moved on during the wait
+                let go = state
+                    .update(cx, |s, _| {
+                        let go = s.codex_switch_gen == gen_mine && !s.codex_switch_running;
+                        if go {
+                            s.codex_switch_running = true;
+                        }
+                        go
+                    })
+                    .unwrap_or(false);
+                if !go {
+                    return;
+                }
+            }
+            first = false;
+            let key = account_key.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { codex::switch(&key) })
+                .await;
+            let step = state
+                .update(cx, |s, cx| {
+                    s.codex_switch_running = false;
+                    let step = retry_step(&result, s.codex_switch_gen, gen_mine, started.elapsed());
+                    match step {
+                        Step::Superseded => {}
+                        Step::Done => {
+                            s.codex_switching = None;
+                            s.codex_notice = Some(match &result {
+                                Ok(o) => codex_switch_notice(o),
+                                Err(e) => {
+                                    format!("{}{e}", l("Couldn't switch: ", "Geçilemedi: "))
+                                }
+                            });
+                        }
+                        Step::Wait => {
+                            s.codex_notice = result.as_ref().ok().map(codex_switch_notice);
+                        }
+                        Step::GiveUp => {
+                            s.codex_switching = None;
+                            s.codex_notice = Some(
+                                l(
+                                    "Codex stayed busy; switch again later.",
+                                    "Codex meşgul kaldı; daha sonra tekrar geç.",
+                                )
+                                .to_string(),
+                            );
+                        }
+                    }
+                    cx.notify();
+                    step
+                })
+                .unwrap_or(Step::Superseded);
+            match step {
+                Step::Superseded => return,
+                Step::Done | Step::GiveUp => {
+                    let _ = cx.update(refresh_codex);
+                    return;
+                }
+                Step::Wait => {
+                    cx.background_executor().timer(CODEX_RETRY_EVERY).await;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
 pub fn refresh_usage(cx: &mut App) {
     let state = cx.global::<Globals>().state.clone();
     if state.read(cx).usage_scanning {
@@ -1090,17 +1643,25 @@ pub fn refresh_usage(cx: &mut App) {
         cx.notify();
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let (prices, recs) = cx
+        let (prices, recs, codex_scan) = cx
             .background_executor()
             .spawn(async {
                 let prices = PriceBook::load_with_overlay();
                 let recs = usage::collect_records();
-                (prices, recs)
+                let codex_scan = codex_usage::logs_present().then(codex_usage::collect);
+                (prices, recs, codex_scan)
             })
             .await;
         let _ = state.update(cx, |s, cx| {
             s.prices = Arc::new(prices);
             s.records = Arc::new(recs);
+            s.codex_logs = codex_scan.is_some();
+            let scan = codex_scan.unwrap_or_default();
+            s.codex_records = Arc::new(scan.recs);
+            s.codex_snapshots = Arc::new(scan.snapshots);
+            if let Some(list) = &mut s.codex {
+                codex::merge_snapshots(list, &s.codex_snapshots, now_secs(), s.codex_active_since);
+            }
             s.usage_scanning = false;
             s.usage_scanned_once = true;
             s.recompute_summary();
@@ -1112,10 +1673,45 @@ pub fn refresh_usage(cx: &mut App) {
     .detach();
 }
 
+/// The current Codex account's name and its fuller window (used %), primary or
+/// secondary, leaving out windows past their reset. None without an account or a window.
+fn codex_tightest(list: &codex::AccountList) -> Option<(&str, f64)> {
+    let acc = list
+        .active()
+        .or_else(|| list.accounts.iter().find(|a| a.active))?;
+    let usage = acc.usage.as_ref()?;
+    let used = [&usage.primary, &usage.secondary]
+        .into_iter()
+        .flatten()
+        .filter(|w| !w.reset_passed)
+        .map(|w| w.used_percent)
+        .reduce(f64::max)?;
+    Some((acc.name(), used))
+}
+
+/// The menu bar title with Codex's figure (`codex`, used %) after Claude's: " C 66% · X 91%".
+/// An empty Claude title leaves " X 91%".
+fn title_with_codex(claude: &str, codex: Option<f64>, mode: settings::PercentMode) -> String {
+    let Some(used) = codex else {
+        return claude.to_string();
+    };
+    let x = format!("X {:.0}%", mode.value(used));
+    if claude.is_empty() {
+        format!(" {x}")
+    } else {
+        format!(" C{claude} · {x}")
+    }
+}
+
 pub fn update_title(cx: &mut App) {
     let g = cx.global::<Globals>();
     let state = g.state.read(cx);
     let mode = state.prefs.percent_mode;
+    let codex = state
+        .prefs
+        .codex_in_title
+        .then(|| state.codex.as_ref().and_then(codex_tightest))
+        .flatten();
     let title = match (state.prefs.title_mode, state.active_account()) {
         (TitleMode::Off, _) | (_, None) => String::new(),
         (_, Some(acc)) if acc.is_api_key() => {
@@ -1159,11 +1755,17 @@ pub fn update_title(cx: &mut App) {
             }
         }
     };
-    g.status.set_title(&title);
+    // the tray icon fits one number, which stays Claude's; Codex goes in the tooltip
+    if cfg!(target_os = "windows") {
+        g.status.set_title(&title);
+    } else {
+        g.status
+            .set_title(&title_with_codex(&title, codex.map(|(_, used)| used), mode));
+    }
     // the tray icon fits one number; its tooltip has the full reading
     #[cfg(target_os = "windows")]
     {
-        let tip = match state.active_account() {
+        let mut tip = match state.active_account() {
             None => APP_NAME.to_string(),
             Some(acc) if acc.is_api_key() => {
                 let mut tip = format!("{APP_NAME} · {} · API", acc.name());
@@ -1200,6 +1802,10 @@ pub fn update_title(cx: &mut App) {
                 tip
             }
         };
+        if let Some((name, used)) = codex {
+            let v = mode.value(used);
+            tip.push_str(&lf!("\nCodex: {name} {v:.0}%", "\nCodex: {name} %{v:.0}"));
+        }
         g.status.set_tooltip(&tip);
     }
 }
@@ -1283,6 +1889,80 @@ pub fn set_account_enabled(cx: &mut App, number: u32, enabled: bool) {
             cx.notify();
         });
         let _ = cx.update(refresh_accounts);
+    })
+    .detach();
+}
+
+/// The usage details window, showing `product`; one at a time.
+pub fn open_details(cx: &mut App, product: Product) {
+    close_window(cx);
+    if let Some(h) = cx.global::<Globals>().details_window {
+        if h.update(cx, |root, window, cx| {
+            root.show(product, cx);
+            window.activate_window();
+        })
+        .is_ok()
+        {
+            cx.activate(true);
+            return;
+        }
+        cx.global_mut::<Globals>().details_window = None;
+    }
+    let bounds = Bounds::centered(None, size(px(900.0), px(720.0)), cx);
+    let handle = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some(l("Swapbar Usage", "Swapbar Kullanım").into()),
+                appears_transparent: TRANSPARENT_TITLEBAR,
+                traffic_light_position: Some(point(px(12.0), px(12.0))),
+            }),
+            focus: true,
+            show: true,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: true,
+            window_min_size: Some(size(px(720.0), px(560.0))),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| details_ui::DetailsRoot::new(product, window, cx)),
+    );
+    match handle {
+        Ok(h) => {
+            cx.global_mut::<Globals>().details_window = Some(h);
+            cx.activate(true);
+        }
+        Err(e) => eprintln!("kullanım penceresi açılamadı: {e}"),
+    }
+}
+
+/// The Install button for codex-auth (popover, Settings): npm runs off the UI thread, the
+/// notice shows progress or the error, then the Codex accounts reload.
+pub fn install_codex_auth_clicked(cx: &mut App) {
+    let state = cx.global::<Globals>().state.clone();
+    if state.read(cx).codex_auth_installing {
+        return;
+    }
+    state.update(cx, |s, cx| {
+        s.codex_auth_installing = true;
+        s.codex_notice = Some(l("Installing codex-auth…", "codex-auth kuruluyor…").to_string());
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = cx
+            .background_executor()
+            .spawn(async { setup::install_codex_auth() })
+            .await;
+        let _ = state.update(cx, |s, cx| {
+            s.codex_auth_installing = false;
+            s.codex_notice = Some(match result {
+                Ok(()) => l("codex-auth installed.", "codex-auth kuruldu.").to_string(),
+                Err(e) => e,
+            });
+            cx.notify();
+        });
+        let _ = cx.update(refresh_codex);
     })
     .detach();
 }
@@ -1423,6 +2103,10 @@ pub fn toggle_window(cx: &mut App) {
             status.set_highlighted(true);
             statusbar::watch_outside_clicks(true);
             cx.activate(true);
+            cx.global::<Globals>().state.clone().update(cx, |s, cx| {
+                s.codex_notice = None;
+                cx.notify();
+            });
             refresh_accounts(cx);
         }
         Err(e) => eprintln!("pencere açılamadı: {e}"),
@@ -1487,4 +2171,125 @@ fn popover_placement(
         bounds.origin,
         f32::from(bounds.size.height),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attribution::Owner;
+    use crate::codex::TEST_LIST;
+
+    #[test]
+    fn owner_label_resolves_codex_accounts() {
+        let mut s = AppState::new_for_test();
+        s.codex = Some(codex::parse_list(TEST_LIST).unwrap()); // alias "work" for acc-1
+        assert_eq!(s.owner_label(&Owner::Codex("acc-1".into())), "work");
+        let last4 = "9f3e";
+        assert_eq!(
+            s.owner_label(&Owner::Codex("acc-77a1-9f3e".into())),
+            lf!("Codex account ·{last4}", "Codex hesabı ·{last4}")
+        );
+        // without codex-auth too, and with an id shorter than four
+        s.codex = None;
+        let last4 = "zz";
+        assert_eq!(
+            s.owner_label(&Owner::Codex("zz".into())),
+            lf!("Codex account ·{last4}", "Codex hesabı ·{last4}")
+        );
+    }
+
+    #[test]
+    fn title_adds_codex_when_there_is_a_reading() {
+        use settings::PercentMode;
+        assert_eq!(
+            title_with_codex(" 66%", Some(9.0), PercentMode::Remaining),
+            " C 66% · X 91%"
+        );
+        assert_eq!(
+            title_with_codex(" 66%", None, PercentMode::Remaining),
+            " 66%"
+        );
+        assert_eq!(
+            title_with_codex(" 34%·60%", Some(9.4), PercentMode::Used),
+            " C 34%·60% · X 9%"
+        );
+        // no Claude title (turned off, or no current account): Codex alone
+        assert_eq!(
+            title_with_codex("", Some(9.0), PercentMode::Remaining),
+            " X 91%"
+        );
+        assert_eq!(title_with_codex("", None, PercentMode::Remaining), "");
+    }
+
+    #[test]
+    fn codex_tightest_is_the_fuller_window_of_the_active_account() {
+        let mut list = codex::parse_list(TEST_LIST).unwrap(); // 16 % and 26 %
+        assert_eq!(codex_tightest(&list), Some(("work", 26.0)));
+        // a window past its reset is left out
+        let u = list.accounts[0].usage.as_mut().unwrap();
+        u.secondary.as_mut().unwrap().reset_passed = true;
+        u.secondary.as_mut().unwrap().used_percent = 0.0;
+        assert_eq!(codex_tightest(&list), Some(("work", 16.0)));
+        let u = list.accounts[0].usage.as_mut().unwrap();
+        u.primary.as_mut().unwrap().reset_passed = true;
+        assert_eq!(codex_tightest(&list), None);
+        list.accounts[0].usage = None;
+        assert_eq!(codex_tightest(&list), None);
+        list.active_account_key = None;
+        list.accounts[0].active = false;
+        assert_eq!(codex_tightest(&list), None);
+    }
+
+    #[test]
+    fn retry_step_decides_each_outcome() {
+        use codex::DaemonOutcome::*;
+        let s = Duration::from_secs;
+        assert_eq!(retry_step(&Ok(Deferred), 2, 2, s(0)), Step::Wait);
+        assert_eq!(retry_step(&Ok(Deferred), 3, 2, s(0)), Step::Superseded);
+        assert_eq!(retry_step(&Ok(Reloaded), 2, 2, s(9)), Step::Done);
+        assert_eq!(retry_step(&Ok(Other), 2, 2, s(9)), Step::Done);
+        assert_eq!(retry_step(&Err("x".into()), 2, 2, s(9)), Step::Done);
+        assert_eq!(retry_step(&Ok(Deferred), 2, 2, s(600)), Step::GiveUp);
+    }
+
+    #[test]
+    fn codex_samples_take_the_five_hour_window_to_the_minute() {
+        let mut list = codex::parse_list(TEST_LIST).unwrap();
+        let w = |minutes, reset| codex::Window {
+            used_percent: 40.0,
+            window_minutes: Some(minutes),
+            resets_at: Some(reset),
+            reset_passed: false,
+        };
+        let usage = list.accounts[0].usage.get_or_insert_with(Default::default);
+        usage.primary = Some(w(300, 1_000_000_037));
+        let got = codex_samples(&list, 5);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].product, Product::Codex);
+        assert_eq!(got[0].account, list.accounts[0].account_key);
+        assert_eq!(got[0].resets_at, 1_000_000_020);
+        // a weekly window is not the 5h window
+        list.accounts[0].usage.as_mut().unwrap().primary = Some(w(10080, 1_000_000_037));
+        assert!(codex_samples(&list, 5).is_empty());
+    }
+
+    #[test]
+    fn claude_samples_round_jittering_reset_times() {
+        let json = |reset: &str| {
+            format!(
+                r#"{{"number":1,"email":"a@b.c","usage":{{"fiveHour":{{"pct":12.5,"resetsAt":"{reset}"}}}}}}"#
+            )
+        };
+        let acc = |reset: &str| -> cswap::Account { serde_json::from_str(&json(reset)).unwrap() };
+        let list = |a| cswap::AccountList {
+            accounts: vec![a],
+            ..Default::default()
+        };
+        let a = claude_samples(&list(acc("2026-10-20T15:00:00.123+00:00")), 1);
+        let b = claude_samples(&list(acc("2026-10-20T15:00:41.900+00:00")), 2);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].resets_at, b[0].resets_at);
+        assert_eq!(a[0].account, "a@b.c");
+        assert_eq!(a[0].used, 12.5);
+    }
 }

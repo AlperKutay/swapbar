@@ -18,6 +18,9 @@ pub enum Tool {
     Cswap,
     Uv,
     Brew,
+    CodexAuth,
+    Codex,
+    Npm,
 }
 
 impl Tool {
@@ -27,6 +30,9 @@ impl Tool {
             Tool::Cswap => "cswap",
             Tool::Uv => "uv",
             Tool::Brew => "brew",
+            Tool::CodexAuth => "codex-auth",
+            Tool::Codex => "codex",
+            Tool::Npm => "npm",
         }
     }
 
@@ -37,6 +43,10 @@ impl Tool {
             match self {
                 Tool::Brew => vec![],
                 Tool::Claude => vec!["claude.exe".into(), "claude.cmd".into()],
+                // npm installs these as .cmd shims; codex-auth may also ship a binary
+                Tool::CodexAuth => vec!["codex-auth.cmd".into(), "codex-auth.exe".into()],
+                Tool::Codex => vec!["codex.cmd".into(), "codex.exe".into()],
+                Tool::Npm => vec!["npm.cmd".into()],
                 t => vec![format!("{}.exe", t.name())],
             }
         } else {
@@ -46,7 +56,7 @@ impl Tool {
 
     /// `CLAUDE_BIN`, `CSWAP_BIN`, … point at a specific binary (tests, odd installs).
     fn env_override(self) -> String {
-        format!("{}_BIN", self.name().to_uppercase())
+        format!("{}_BIN", self.name().to_uppercase().replace('-', "_"))
     }
 }
 
@@ -82,7 +92,59 @@ fn search_dirs() -> Vec<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
+    dirs.extend(node_dirs(&home()));
     dirs
+}
+
+/// Where Node version managers and npm prefixes put global tools (codex-auth, npm), after
+/// the folders above so nothing found before changes: ~/.npm-global/bin, Volta, Bun, the
+/// newest nvm Node and, on macOS, fnm's default Node. Only folders that exist.
+fn node_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        home.join(".npm-global").join("bin"),
+        home.join(".volta").join("bin"),
+        home.join(".bun").join("bin"),
+    ];
+    dirs.extend(newest_nvm_bin(
+        &home.join(".nvm").join("versions").join("node"),
+    ));
+    if cfg!(target_os = "macos") {
+        dirs.push(
+            home.join(".local")
+                .join("share")
+                .join("fnm")
+                .join("aliases")
+                .join("default")
+                .join("bin"),
+        );
+    }
+    dirs.retain(|d| d.is_dir());
+    dirs
+}
+
+/// The `bin` of the newest Node under nvm's `versions/node` (`v20.11.1`, ...), by version
+/// number, not by name: v9 is older than v10.
+fn newest_nvm_bin(versions: &Path) -> Option<PathBuf> {
+    let version = |name: &str| -> Option<Vec<u64>> {
+        name.strip_prefix('v')?
+            .split('.')
+            .map(|n| n.parse().ok())
+            .collect()
+    };
+    std::fs::read_dir(versions)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let v = version(&e.file_name().to_string_lossy())?;
+            Some((v, e.path()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, p)| p.join("bin"))
+}
+
+/// The PATH [`command`] gives the programs it runs.
+pub fn path_var() -> Option<std::ffi::OsString> {
+    std::env::join_paths(search_dirs()).ok()
 }
 
 pub fn find(tool: Tool) -> Option<PathBuf> {
@@ -101,7 +163,7 @@ pub fn find(tool: Tool) -> Option<PathBuf> {
 /// other (uv → python, brew → git) work from an app started by launchd.
 pub fn command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
-    if let Ok(path) = std::env::join_paths(search_dirs()) {
+    if let Some(path) = path_var() {
         cmd.env("PATH", path);
     }
     // Python (cswap, uv's tools) would write the console code page, not UTF-8, to a pipe
@@ -143,6 +205,15 @@ pub struct Tools {
     pub cswap_version: Option<String>,
     pub uv: Option<PathBuf>,
     pub brew: Option<PathBuf>,
+    pub codex: Option<PathBuf>,
+    pub codex_auth: Option<PathBuf>,
+}
+
+impl Tools {
+    /// Codex is here but codex-auth, which Swapbar needs to manage its accounts, is not.
+    pub fn offers_codex_auth(&self) -> bool {
+        self.codex.is_some() && self.codex_auth.is_none()
+    }
 }
 
 /// `cswap --version` of the binary at `path`, e.g. "0.26.0".
@@ -161,7 +232,76 @@ pub fn detect() -> Tools {
         cswap_version,
         uv: find(Tool::Uv),
         brew: find(Tool::Brew),
+        codex: find(Tool::Codex),
+        codex_auth: find(Tool::CodexAuth),
     }
+}
+
+/// The line of npm's stderr that says why it failed. The last line is usually just
+/// "A complete log of this run can be found in: …", so prefer the cause (EACCES, EPERM,
+/// `code …`), then the first other `npm error` line, then the last non-empty line.
+fn npm_failure_line(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let is_log = |l: &str| l.contains("A complete log of this run");
+    let is_npm = |l: &str| l.starts_with("npm error") || l.starts_with("npm ERR!");
+    lines
+        .iter()
+        .find(|l| {
+            !is_log(l) && (l.contains("EACCES") || l.contains("EPERM") || l.contains("code "))
+        })
+        .or_else(|| lines.iter().find(|l| is_npm(l) && !is_log(l)))
+        .or_else(|| lines.last())
+        .map(|l| l.to_string())
+        .unwrap_or_default()
+}
+
+/// The command Swapbar runs to install codex-auth.
+pub const CODEX_AUTH_INSTALL: &str = "npm install -g @loongphy/codex-auth";
+
+/// Install codex-auth with npm. Blocks; call it from the background executor.
+pub fn install_codex_auth() -> Result<(), String> {
+    install_codex_auth_with(find(Tool::Npm))
+}
+
+fn install_codex_auth_with(npm: Option<PathBuf>) -> Result<(), String> {
+    let npm = npm.ok_or(l(
+        "npm not found. Install Node.js, then run: npm install -g @loongphy/codex-auth",
+        "npm bulunamadı. Node.js'i kur, sonra şunu çalıştır: npm install -g @loongphy/codex-auth",
+    ))?;
+    let out = command(&npm)
+        .args(["install", "-g", "@loongphy/codex-auth"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{CODEX_AUTH_INSTALL}: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let detail = npm_failure_line(&err);
+        let detail = detail.as_str();
+        let status = out.status;
+        return Err(if detail.is_empty() {
+            lf!(
+                "`{CODEX_AUTH_INSTALL}` failed ({status})",
+                "`{CODEX_AUTH_INSTALL}` başarısız oldu ({status})"
+            )
+        } else {
+            lf!(
+                "`{CODEX_AUTH_INSTALL}` failed ({status}): {detail}",
+                "`{CODEX_AUTH_INSTALL}` başarısız oldu ({status}): {detail}"
+            )
+        });
+    }
+    if find(Tool::CodexAuth).is_none() {
+        return Err(l(
+            "codex-auth was installed but can't be found",
+            "codex-auth kuruldu ama bulunamıyor",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Astral's installer; it puts `uv` in ~/.local/bin.
@@ -421,6 +561,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nvm_newest_node_is_picked_by_version_number() {
+        let dir = std::env::temp_dir().join(format!("swapbar-nvm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let versions = dir.join(".nvm").join("versions").join("node");
+        for v in ["v9.11.2", "v20.11.1", "v20.9.0", "system", "v18.20.4"] {
+            std::fs::create_dir_all(versions.join(v).join("bin")).unwrap();
+        }
+        assert_eq!(
+            newest_nvm_bin(&versions),
+            Some(versions.join("v20.11.1").join("bin"))
+        );
+        assert_eq!(newest_nvm_bin(&dir.join("none")), None);
+        // only existing folders, nvm's among them
+        std::fs::create_dir_all(dir.join(".bun").join("bin")).unwrap();
+        assert_eq!(
+            node_dirs(&dir),
+            vec![
+                dir.join(".bun").join("bin"),
+                versions.join("v20.11.1").join("bin")
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn install_plan_installs_uv_only_when_missing() {
         let mut t = Tools::default();
         assert_eq!(
@@ -434,6 +599,43 @@ mod tests {
         );
         t.uv = Some("/opt/homebrew/bin/uv".into());
         assert_eq!(install_plan(&t), ["uv tool install claude-swap"]);
+    }
+
+    #[test]
+    fn codex_auth_is_offered_only_with_codex_and_without_codex_auth() {
+        let mut t = Tools::default();
+        assert!(!t.offers_codex_auth());
+        t.codex = Some("/usr/bin/codex".into());
+        assert!(t.offers_codex_auth());
+        t.codex_auth = Some("/usr/bin/codex-auth".into());
+        assert!(!t.offers_codex_auth());
+    }
+
+    #[test]
+    fn installing_codex_auth_without_npm_says_how_to_do_it_by_hand() {
+        assert_eq!(
+            install_codex_auth_with(None),
+            Err(l(
+                "npm not found. Install Node.js, then run: npm install -g @loongphy/codex-auth",
+                "npm bulunamadı. Node.js'i kur, sonra şunu çalıştır: npm install -g @loongphy/codex-auth"
+            )
+            .to_string())
+        );
+    }
+
+    #[test]
+    fn npm_failure_shows_the_cause_not_the_log_path() {
+        let eacces = "npm error code EACCES\n\
+npm error syscall mkdir\n\
+npm error path /usr/local/lib/node_modules/@loongphy\n\
+npm error errno -13\n\
+npm error Error: EACCES: permission denied, mkdir '/usr/local/lib/node_modules/@loongphy'\n\
+npm error A complete log of this run can be found in: /root/.npm/_logs/x-debug-0.log\n";
+        assert_eq!(npm_failure_line(eacces), "npm error code EACCES");
+        let plain = "npm error 404 Not Found\nnpm error A complete log of this run can be found in: /x.log\n";
+        assert_eq!(npm_failure_line(plain), "npm error 404 Not Found");
+        assert_eq!(npm_failure_line("boom\n\nlast words\n"), "last words");
+        assert_eq!(npm_failure_line(""), "");
     }
 
     #[test]

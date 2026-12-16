@@ -3,14 +3,16 @@ use gpui::{
     Styled, Subscription, Window, div, prelude::*, px, relative, rgb,
 };
 
+use crate::Product;
 use crate::advice::{self, Suggestion};
 use crate::assets::icon;
+use crate::codex;
 use crate::cswap::{Account, Window as UsageWindow};
 use crate::i18n::l;
 use crate::lf;
 use crate::settings::{PercentMode, Prefs};
 use crate::update::{CswapUpdate, Release};
-use crate::usage::{Summary, format_tokens, format_usd};
+use crate::usage::{Summary, Totals, format_tokens, format_usd};
 use crate::{AppState, Globals};
 
 /// System UI font for labels; a monospaced face only where digits must line up.
@@ -38,6 +40,10 @@ struct T {
     track: u32,
     cache: u32,
     accent: u32,
+    /// Codex's own mark: its active account's dot and status.
+    codex: u32,
+    /// The selected segment of the Claude / Codex control.
+    raised: u32,
     ok: u32,
     warn: u32,
     danger: u32,
@@ -53,6 +59,8 @@ const LIGHT: T = T {
     track: 0xe9e8e4,
     cache: 0xc9c8c3,
     accent: 0xff4101,
+    codex: 0x10a37f,
+    raised: 0xffffff,
     ok: 0x34a853,
     warn: 0xe0a100,
     danger: 0xd93025,
@@ -68,6 +76,8 @@ const DARK: T = T {
     track: 0x363634,
     cache: 0x5f5e5a,
     accent: 0xff5a1f,
+    codex: 0x19c37d,
+    raised: 0x3d3d3a,
     ok: 0x3fbf62,
     warn: 0xf0b429,
     danger: 0xff5f52,
@@ -137,6 +147,16 @@ fn num(s: impl Into<SharedString>) -> gpui::Div {
 }
 
 fn section_header(glyph: &str, title: &str, trailing: Option<String>) -> impl IntoElement {
+    header_row(glyph, title, trailing, None)
+}
+
+/// A section header; `link` goes after the trailing text.
+fn header_row(
+    glyph: &str,
+    title: &str,
+    trailing: Option<String>,
+    link: Option<gpui::AnyElement>,
+) -> impl IntoElement {
     let mut row = div()
         .flex()
         .items_center()
@@ -158,12 +178,21 @@ fn section_header(glyph: &str, title: &str, trailing: Option<String>) -> impl In
                         .child(title.to_string()),
                 ),
         );
-    if let Some(text) = trailing {
+    if trailing.is_some() || link.is_some() {
         row = row.child(
             div()
-                .text_size(px(10.5))
-                .text_color(c(t().tertiary))
-                .child(text),
+                .flex()
+                .items_center()
+                .gap_2()
+                .when_some(trailing, |d, text| {
+                    d.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(c(t().tertiary))
+                            .child(text),
+                    )
+                })
+                .when_some(link, |d, link| d.child(link)),
         );
     }
     row
@@ -744,6 +773,22 @@ fn setup_button(label: &'static str, entry: crate::onboarding::Entry) -> impl In
     )
 }
 
+/// "updated just now" / "updated 5m ago" for a reading `seconds` old.
+fn updated(seconds: f64) -> String {
+    if seconds < 90.0 {
+        l("updated just now", "az önce güncellendi").to_string()
+    } else {
+        lf!("updated {}", "{} güncellendi", ago(seconds))
+    }
+}
+
+fn accounts_title(prefs: &Prefs) -> &'static str {
+    match prefs.percent_mode {
+        PercentMode::Remaining => l("Accounts · quota remaining", "Hesaplar · kalan kota"),
+        PercentMode::Used => l("Accounts · quota used", "Hesaplar · kullanılan kota"),
+    }
+}
+
 fn accounts_section(
     state: &AppState,
     suggested: Option<u32>,
@@ -758,18 +803,9 @@ fn accounts_section(
                 .filter_map(|a| a.usage_age_seconds)
                 .reduce(f64::min)
         })
-        .map(|s| {
-            if s < 90.0 {
-                l("updated just now", "az önce güncellendi").to_string()
-            } else {
-                lf!("updated {}", "{} güncellendi", ago(s))
-            }
-        });
+        .map(updated);
     let prefs = &state.prefs;
-    let title = match prefs.percent_mode {
-        PercentMode::Remaining => l("Accounts · quota remaining", "Hesaplar · kalan kota"),
-        PercentMode::Used => l("Accounts · quota used", "Hesaplar · kullanılan kota"),
-    };
+    let title = accounts_title(prefs);
     let mut col = div()
         .flex()
         .flex_col()
@@ -855,6 +891,318 @@ fn accounts_section(
     col
 }
 
+// ---------- Claude / Codex ----------
+
+/// The Claude / Codex control over the body; shown only when Codex is there to pick.
+fn product_tabs(state: &AppState, tab: Product) -> impl IntoElement {
+    let claude = state.accounts.as_ref().map(|l| {
+        l.accounts
+            .iter()
+            .filter(|a| !state.prefs.is_hidden(a.number))
+            .count()
+    });
+    let codex = state.codex.as_ref().map(|l| {
+        l.accounts
+            .iter()
+            .filter(|a| !state.prefs.hidden_codex_accounts.contains(&a.account_key))
+            .count()
+    });
+    let segment = |product: Product, label: &'static str, count: Option<usize>| {
+        let selected = product == tab;
+        div()
+            .id(match product {
+                Product::Claude => "tab-claude",
+                Product::Codex => "tab-codex",
+            })
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c(if selected { t().text } else { t().secondary }))
+            .when(selected, |d| d.bg(c(t().raised)).shadow_sm())
+            .when(!selected, |d| {
+                d.cursor_pointer().hover(|d| d.text_color(c(t().text)))
+            })
+            .child(label)
+            .when_some(count, |d, n| {
+                d.child(
+                    div()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(c(t().tertiary))
+                        .child(n.to_string()),
+                )
+            })
+            .on_click(move |_, _, cx| {
+                if !selected {
+                    crate::update_prefs(cx, |p| p.tab = product);
+                }
+            })
+    };
+    div().px_4().pt_3().child(
+        div()
+            .flex()
+            .p(px(2.0))
+            .rounded(px(8.0))
+            .bg(c(t().track))
+            // not ✳, which Windows draws as a colour emoji
+            .child(segment(Product::Claude, "✻ Claude", claude))
+            .child(segment(Product::Codex, "◎ Codex", codex)),
+    )
+}
+
+/// cswap's countdown and clock for a reset at `resets_at` (Unix seconds): "5d 12h",
+/// "1h 59m" or "45m", and "20:39" today or "Jul 5 08:59" in local time.
+fn countdown_parts(resets_at: i64, now: chrono::DateTime<chrono::Utc>) -> (String, String) {
+    let total = (resets_at - now.timestamp()).max(0);
+    let (days, hours, minutes) = (total / 86400, total % 86400 / 3600, total % 3600 / 60);
+    let countdown = if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    };
+    let at = chrono::DateTime::from_timestamp(resets_at, 0).unwrap_or(now);
+    (countdown, advice::local_clock(at, now))
+}
+
+/// A Codex window in the shape `quota_row` draws. A window whose reset has passed reads
+/// as unused, with "reset 14:32" in place of a countdown.
+fn codex_window(w: &codex::Window, now: chrono::DateTime<chrono::Utc>) -> UsageWindow {
+    let mut out = UsageWindow {
+        pct: if w.reset_passed { 0.0 } else { w.used_percent },
+        ..Default::default()
+    };
+    if let Some(at) = w.resets_at {
+        let (countdown, clock) = countdown_parts(at, now);
+        out.resets_at = chrono::DateTime::from_timestamp(at, 0).map(|t| t.to_rfc3339());
+        if w.reset_passed {
+            out.countdown = Some(lf!("reset {clock}", "sıfırlandı {clock}"));
+        } else {
+            out.countdown = Some(countdown);
+            out.clock = Some(clock);
+        }
+    }
+    out
+}
+
+fn codex_account_row(acc: &codex::Account, state: &AppState, is_last: bool) -> impl IntoElement {
+    let prefs = &state.prefs;
+    let active = acc.active;
+    let key = acc.account_key.clone();
+    let status: (String, u32) = if state.codex_switching.as_deref() == Some(key.as_str()) {
+        (l("switching…", "geçiliyor…").into(), t().secondary)
+    } else if active {
+        (l("active", "aktif").into(), t().codex)
+    } else {
+        (String::new(), t().tertiary)
+    };
+
+    let title = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .size(px(7.0))
+                .rounded_full()
+                .bg(c(if active { t().codex } else { t().hairline }))
+                .flex_shrink_0(),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(c(t().text))
+                .child(acc.name().to_string()),
+        )
+        .when_some(acc.plan.as_deref().map(codex::plan_label), |d, plan| {
+            d.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .rounded(px(4.0))
+                    .bg(c(t().hover))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(t().secondary))
+                    .whitespace_nowrap()
+                    .child(plan),
+            )
+        })
+        .child(div().flex_1())
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.0))
+                .text_color(c(status.1))
+                .whitespace_nowrap()
+                .child(status.0),
+        );
+
+    let now = chrono::Utc::now();
+    let usage = acc.usage.as_ref();
+    let mut quotas = div().flex().flex_col().gap_0p5().pl(px(15.0));
+    for (w, minutes) in [
+        (usage.and_then(|u| u.primary.as_ref()), 300),
+        (usage.and_then(|u| u.secondary.as_ref()), 10080),
+    ] {
+        let label = codex::window_label(w.and_then(|w| w.window_minutes).unwrap_or(minutes));
+        let window = w.map(|w| codex_window(w, now));
+        quotas = quotas.child(quota_row(&label, window.as_ref(), prefs, false, None));
+    }
+
+    div()
+        .id(SharedString::from(format!("codex-{key}")))
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .px_4()
+        .py_2p5()
+        .when(!is_last, |d| d.border_b_1().border_color(c(t().hairline)))
+        .when(!active, |d| {
+            d.cursor_pointer().hover(|d| d.bg(c(t().hover)))
+        })
+        .child(title)
+        .child(quotas)
+        .on_click(move |_, _, cx| {
+            if !active {
+                crate::switch_codex(cx, key.clone());
+            }
+        })
+}
+
+fn codex_install_row(installing: bool) -> impl IntoElement {
+    div().px_4().py_2().child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .text_color(c(t().secondary))
+                    .child(l(
+                        "Install codex-auth to see and switch Codex accounts.",
+                        "Codex hesaplarını görmek ve geçmek için codex-auth'u kur.",
+                    )),
+            )
+            .child(
+                div()
+                    .id("install-codex-auth")
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(c(t().accent))
+                    .when(installing, |d| d.opacity(0.45))
+                    .when(!installing, |d| {
+                        d.cursor_pointer()
+                            .hover(|d| d.opacity(0.85))
+                            .on_click(|_, _, cx| crate::install_codex_auth_clicked(cx))
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(0xffffff))
+                    .child(if installing {
+                        l("Installing…", "Kuruluyor…")
+                    } else {
+                        l("Install", "Kur")
+                    }),
+            ),
+    )
+}
+
+fn message(text: impl Into<SharedString>, color: u32) -> impl IntoElement {
+    div()
+        .px_4()
+        .py_2()
+        .text_size(px(11.5))
+        .text_color(c(color))
+        .child(text.into())
+}
+
+fn codex_accounts_section(state: &AppState) -> impl IntoElement {
+    let prefs = &state.prefs;
+    let now = chrono::Utc::now().timestamp();
+    let fresh = state
+        .codex
+        .as_ref()
+        .and_then(|l| {
+            l.accounts
+                .iter()
+                .filter_map(|a| a.usage.as_ref()?.updated_at)
+                .max()
+        })
+        .map(|t| updated((now - t).max(0) as f64));
+    let mut col = div().flex().flex_col();
+    if let Some(notice) = &state.codex_notice {
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_4()
+                .pt_3()
+                .text_size(px(11.5))
+                .text_color(c(t().secondary))
+                .child(icon("info", 12.0, c(t().codex)))
+                .child(notice.clone()),
+        );
+    }
+    col = col.child(section_header("users", accounts_title(prefs), fresh));
+    if !state.codex_available {
+        return col.child(codex_install_row(state.codex_auth_installing));
+    }
+    match (&state.codex, &state.codex_error) {
+        (Some(list), _) => {
+            let visible: Vec<&codex::Account> = list
+                .accounts
+                .iter()
+                .filter(|a| !prefs.hidden_codex_accounts.contains(&a.account_key))
+                .collect();
+            let n = visible.len();
+            if n == 0 {
+                col = col.child(message(
+                    if list.accounts.is_empty() {
+                        l("No Codex accounts yet.", "Henüz Codex hesabı yok.")
+                    } else {
+                        l(
+                            "All Codex accounts are hidden. Show them in Settings.",
+                            "Tüm Codex hesapları gizli. Ayarlar'dan gösterebilirsin.",
+                        )
+                    },
+                    t().secondary,
+                ));
+            }
+            for (i, acc) in visible.iter().enumerate() {
+                col = col.child(codex_account_row(acc, state, i + 1 == n));
+            }
+        }
+        (None, Some(err)) => col = col.child(message(err.clone(), t().danger)),
+        (None, None) => col = col.child(message(l("Loading…", "Yükleniyor…"), t().tertiary)),
+    }
+    if let (Some(_), Some(err)) = (&state.codex, &state.codex_error) {
+        col = col.child(message(err.clone(), t().danger));
+    }
+    col
+}
+
 // ---------- usage ----------
 
 const COL_W: f32 = 92.0;
@@ -909,7 +1257,15 @@ fn usage_line(
 }
 
 fn stacked_bar(summary: &Summary) -> impl IntoElement {
-    let tot = &summary.total;
+    div()
+        .px_4()
+        .pt_1()
+        .pb_2()
+        .child(token_split(&summary.total, 4.0))
+}
+
+/// The token split: one bar of input, cache read, cache write and output, and its legend.
+pub(crate) fn token_split(tot: &Totals, height: f32) -> gpui::Div {
     let total = tot.tokens() as f64;
     let segs = [
         (tot.input, t().text),
@@ -919,7 +1275,7 @@ fn stacked_bar(summary: &Summary) -> impl IntoElement {
     ];
     let mut bar = div()
         .flex()
-        .h(px(4.0))
+        .h(px(height))
         .w_full()
         .rounded_full()
         .overflow_hidden()
@@ -960,18 +1316,10 @@ fn stacked_bar(summary: &Summary) -> impl IntoElement {
             pct(tot.cache_create)
         ))
         .child(lf!("output {:.0}%", "çıktı %{:.0}", pct(tot.output)));
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_4()
-        .pt_1()
-        .pb_2()
-        .child(bar)
-        .child(legend)
+    div().flex().flex_col().gap_1().child(bar).child(legend)
 }
 
-fn usage_section(state: &AppState) -> impl IntoElement {
+fn usage_section(state: &AppState, product: Product) -> impl IntoElement {
     let status = if state.usage_scanning {
         Some(l("scanning transcripts…", "transkriptler taranıyor…").to_string())
     } else if state.usage_scanned_once {
@@ -979,23 +1327,46 @@ fn usage_section(state: &AppState) -> impl IntoElement {
     } else {
         None
     };
-    let mut col =
-        div()
-            .flex()
-            .flex_col()
-            .child(section_header("coins", l("Usage", "Kullanım"), status));
+    let details = div()
+        .id("usage-details")
+        .cursor_pointer()
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(c(t().accent))
+        .hover(|d| d.opacity(0.8))
+        .child(l("Details ›", "Ayrıntılar ›"))
+        .on_click(move |_, _, cx| crate::open_details(cx, product))
+        .into_any_element();
+    let mut col = div().flex().flex_col().child(header_row(
+        "coins",
+        l("Usage", "Kullanım"),
+        status,
+        Some(details),
+    ));
 
-    let (Some(today), Some(month)) = (&state.summary_today, &state.summary_month) else {
+    let (today, month, scanning) = match product {
+        Product::Claude => (
+            &state.summary_today,
+            &state.summary_month,
+            l(
+                "Scanning Claude Code transcripts…",
+                "Claude Code transkriptleri taranıyor…",
+            ),
+        ),
+        Product::Codex => (
+            &state.codex_today,
+            &state.codex_month,
+            l("Scanning Codex logs…", "Codex kayıtları taranıyor…"),
+        ),
+    };
+    let (Some(today), Some(month)) = (today, month) else {
         return col.child(
             div()
                 .px_4()
                 .py_2()
                 .text_size(px(12.0))
                 .text_color(c(t().tertiary))
-                .child(l(
-                    "Scanning Claude Code transcripts…",
-                    "Claude Code transkriptleri taranıyor…",
-                )),
+                .child(scanning),
         );
     };
 
@@ -1072,8 +1443,12 @@ fn usage_section(state: &AppState) -> impl IntoElement {
                 .find(|(o, _)| o == owner)
                 .map(|(_, t)| t.cost)
                 .unwrap_or(0.0);
+            let label = match product {
+                Product::Claude => owner.label().to_string(),
+                Product::Codex => state.owner_label(owner),
+            };
             col = col.child(usage_line(
-                owner.label().to_string(),
+                label,
                 if today_cost > 0.0 {
                     format_usd(today_cost)
                 } else {
@@ -1117,7 +1492,7 @@ fn usage_section(state: &AppState) -> impl IntoElement {
     col.child(stacked_bar(month))
 }
 
-fn group(n: u64) -> String {
+pub(crate) fn group(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().rev().enumerate() {
@@ -1162,7 +1537,16 @@ impl Render for Root {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::theme::sync(cx);
         let s = self.state.read(cx).clone();
-        let busy = s.accounts_loading || s.usage_scanning || s.switching.is_some();
+        // a saved Codex tab means nothing once Codex is gone
+        let tab = if s.codex_shown() {
+            s.prefs.tab
+        } else {
+            Product::Claude
+        };
+        let busy = s.accounts_loading
+            || s.usage_scanning
+            || s.switching.is_some()
+            || (tab == Product::Codex && (s.codex_loading || s.codex_switching.is_some()));
 
         let show_usage = s.prefs.show_usage;
         let suggestion = s
@@ -1170,24 +1554,28 @@ impl Render for Root {
             .as_ref()
             .and_then(|l| advice::suggestion(l, &s.prefs))
             .filter(|_| s.switching.is_none());
-        let body = div()
+        let mut body = div()
             .id("body")
             .flex_1()
             .overflow_y_scroll()
-            .when_some(s.update.as_ref(), |d, r| d.child(update_banner(r)))
-            .when_some(s.cswap_update.as_ref(), |d, u| {
-                d.child(cswap_update_banner(u, s.cswap_upgrading))
-            })
-            .when_some(suggestion.as_ref(), |d, sg| d.child(suggestion_banner(sg)))
-            .child(accounts_section(
-                &s,
-                suggestion.as_ref().map(|sg| sg.number),
-                cx,
-            ))
-            .when(show_usage, |d| {
-                d.child(div().px_4().py_1().child(hairline()))
-                    .child(usage_section(&s))
-            });
+            .when_some(s.update.as_ref(), |d, r| d.child(update_banner(r)));
+        body = match tab {
+            Product::Claude => body
+                .when_some(s.cswap_update.as_ref(), |d, u| {
+                    d.child(cswap_update_banner(u, s.cswap_upgrading))
+                })
+                .when_some(suggestion.as_ref(), |d, sg| d.child(suggestion_banner(sg)))
+                .child(accounts_section(
+                    &s,
+                    suggestion.as_ref().map(|sg| sg.number),
+                    cx,
+                )),
+            Product::Codex => body.child(codex_accounts_section(&s)),
+        };
+        let body = body.when(show_usage, |d| {
+            d.child(div().px_4().py_1().child(hairline()))
+                .child(usage_section(&s, tab))
+        });
 
         let footer = div()
             .flex()
@@ -1211,6 +1599,13 @@ impl Render for Root {
                 },
             ))
             .child(div().flex_1())
+            .child(footer_item(
+                "usage",
+                "coins",
+                l("Usage", "Kullanım"),
+                false,
+                move |_, cx| crate::open_details(cx, tab),
+            ))
             .child(footer_item(
                 "settings",
                 "settings-small",
@@ -1237,7 +1632,57 @@ impl Render for Root {
             .font_family(UI_FONT)
             .text_size(px(12.0))
             .text_color(c(t().text))
+            .when(s.codex_shown(), |d| d.child(product_tabs(&s, tab)))
             .child(body)
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(t: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(t, 0).unwrap()
+    }
+
+    #[test]
+    fn countdown_has_cswaps_grammar() {
+        let now = at(1_000_000);
+        let cd = |secs: i64| countdown_parts(1_000_000 + secs, now).0;
+        assert_eq!(cd(5 * 86400 + 12 * 3600 + 59), "5d 12h");
+        assert_eq!(cd(3600 + 59 * 60 + 30), "1h 59m");
+        assert_eq!(cd(45 * 60 + 10), "45m");
+        assert_eq!(cd(-600), "0m");
+    }
+
+    #[test]
+    fn passed_window_reads_unused_with_its_reset_clock() {
+        let now = at(2_000);
+        let w = codex::Window {
+            used_percent: 0.0,
+            window_minutes: Some(300),
+            resets_at: Some(1_000),
+            reset_passed: true,
+        };
+        let out = codex_window(&w, now);
+        assert_eq!(out.pct, 0.0);
+        let clock = advice::local_clock(at(1_000), now);
+        assert_eq!(
+            out.countdown,
+            Some(lf!("reset {clock}", "sıfırlandı {clock}"))
+        );
+        assert_eq!(out.clock, None);
+
+        let live = codex::Window {
+            used_percent: 26.0,
+            resets_at: Some(2_000 + 3_600),
+            reset_passed: false,
+            ..w
+        };
+        let out = codex_window(&live, now);
+        assert_eq!(out.pct, 26.0);
+        assert_eq!(out.countdown.as_deref(), Some("1h 0m"));
+        assert!(out.clock.is_some() && out.resets_at.is_some());
     }
 }

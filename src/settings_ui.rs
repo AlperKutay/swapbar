@@ -10,7 +10,7 @@ use crate::cswap::{self, ConfigList};
 use crate::i18n::{l, os};
 use crate::lf;
 use crate::settings::{Language, PercentMode, Prefs, Theme, TitleMode};
-use crate::{APP_NAME, APP_VERSION, AppState, Globals, hotkey, notify};
+use crate::{APP_NAME, APP_VERSION, AppState, Globals, Product, codex, hotkey, notify};
 
 #[cfg(target_os = "macos")]
 pub(crate) const UI_FONT: &str = ".AppleSystemUIFont";
@@ -132,6 +132,8 @@ impl Page {
 pub struct SettingsRoot {
     state: Entity<AppState>,
     page: Page,
+    /// Which product's accounts the Accounts page shows.
+    accounts_product: Product,
     _subs: Vec<Subscription>,
 }
 
@@ -154,9 +156,14 @@ impl SettingsRoot {
             Ok("about") => Page::About,
             _ => Page::General,
         };
+        let accounts_product = match std::env::var("SWAPBAR_ACCOUNTS_PRODUCT").as_deref() {
+            Ok("codex") => Product::Codex,
+            _ => Product::Claude,
+        };
         SettingsRoot {
             state,
             page,
+            accounts_product,
             _subs: subs,
         }
     }
@@ -786,21 +793,37 @@ fn page_notifications(s: &AppState) -> impl IntoElement {
 
 fn page_menubar(s: &AppState) -> impl IntoElement {
     let p: &Prefs = &s.prefs;
+    let mut title_rows = vec![
+        row(
+            l("Percentage", "Yüzde"),
+            Some(os(
+                l(
+                    "Show how much quota is left, or how much has been used. Applies to the menu bar and the account list.",
+                    "Ne kadar kota kaldığını ya da ne kadar kullanıldığını göster. Menü çubuğu ve hesap listesi için geçerli.",
+                ),
+                l(
+                    "Show how much quota is left, or how much has been used. Applies to the tray icon and the account list.",
+                    "Ne kadar kota kaldığını ya da ne kadar kullanıldığını göster. Tepsi ikonu ve hesap listesi için geçerli.",
+                ),
+            )),
+            segmented(
+                "pct-mode",
+                &PercentMode::ALL,
+                p.percent_mode,
+                PercentMode::label,
+                |m, cx| crate::update_prefs(cx, |p| p.percent_mode = m),
+            ),
+        ),
+        title_mode_row(p),
+    ];
+    if s.codex_shown() {
+        title_rows.push(codex_title_row(p));
+    }
     div()
         .flex()
         .flex_col()
         .child(heading(os(l("Menu bar", "Menü çubuğu"), l("Tray icon", "Tepsi ikonu"))))
-        .child(group(vec![
-            row(
-                l("Percentage", "Yüzde"),
-                Some(os(
-                    l("Show how much quota is left, or how much has been used. Applies to the menu bar and the account list.", "Ne kadar kota kaldığını ya da ne kadar kullanıldığını göster. Menü çubuğu ve hesap listesi için geçerli."),
-                    l("Show how much quota is left, or how much has been used. Applies to the tray icon and the account list.", "Ne kadar kota kaldığını ya da ne kadar kullanıldığını göster. Tepsi ikonu ve hesap listesi için geçerli."),
-                )),
-                segmented("pct-mode", &PercentMode::ALL, p.percent_mode, PercentMode::label, |m, cx| crate::update_prefs(cx, |p| p.percent_mode = m)),
-            ),
-            title_mode_row(p),
-        ]))
+        .child(group(title_rows))
         .child(heading(l("Account rows", "Hesap satırları")))
         .child(group(vec![
             row(l("Show 7-day window", "7 günlük pencereyi göster"), None, toggle("show-7d", p.show_seven_day, |on, cx| crate::update_prefs(cx, |p| p.show_seven_day = on))),
@@ -808,6 +831,26 @@ fn page_menubar(s: &AppState) -> impl IntoElement {
             row(l("Show reset times", "Sıfırlanma zamanlarını göster"), None, toggle("show-reset", p.show_reset_times, |on, cx| crate::update_prefs(cx, |p| p.show_reset_times = on))),
             row(l("Show pace", "Tempoyu göster"), Some(l("Mark windows used faster than an even pace, and say when they would run out.", "Eşit tempodan hızlı harcanan pencereleri işaretle ve ne zaman biteceklerini söyle.")), toggle("show-pace", p.show_pace, |on, cx| crate::update_prefs(cx, |p| p.show_pace = on))),
         ]))
+}
+
+/// Whether the current Codex account's quota joins the title (macOS) or tooltip (Windows).
+fn codex_title_row(p: &Prefs) -> gpui::AnyElement {
+    row(
+        l("Also show Codex quota", "Codex kotasını da göster"),
+        Some(os(
+            l(
+                "Adds the current Codex account's quota, the fuller of its two windows, after Claude's: C 66% · X 91%.",
+                "Aktif Codex hesabının kotasını, iki penceresinden daha dolu olanı, Claude'unkinin yanına ekler: C 66% · X 91%.",
+            ),
+            l(
+                "Adds a line with the current Codex account's quota, the fuller of its two windows, to the icon's tooltip. The number in the icon stays Claude's.",
+                "İkonun ipucuna aktif Codex hesabının kotasını, iki penceresinden daha dolu olanı, bir satır olarak ekler. İkondaki sayı Claude'un kalır.",
+            ),
+        )),
+        toggle("codex-in-title", p.codex_in_title, |on, cx| {
+            crate::update_prefs(cx, |p| p.codex_in_title = on)
+        }),
+    )
 }
 
 /// What shows beside the menu bar icon. A tray icon only has room for one number, so on
@@ -1157,7 +1200,7 @@ pub(crate) fn api_key_row(
     )
 }
 
-fn page_accounts(s: &AppState) -> impl IntoElement {
+fn claude_accounts(s: &AppState) -> impl IntoElement {
     let mut rows: Vec<gpui::AnyElement> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     match &s.accounts {
@@ -1232,6 +1275,229 @@ fn page_accounts(s: &AppState) -> impl IntoElement {
                 button("run-setup", l("Open", "Aç"), false, |cx| crate::onboarding::open(cx, crate::onboarding::Entry::Welcome)),
             ),
         ]))
+}
+
+/// The Accounts page: Claude's accounts, or Codex's when `switch` (shown while Codex is
+/// there) picks them.
+fn page_accounts(
+    s: &AppState,
+    product: Product,
+    switch: Option<gpui::AnyElement>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .when_some(switch, |d, sw| d.child(sw))
+        .child(match product {
+            Product::Claude => claude_accounts(s).into_any_element(),
+            Product::Codex => codex_accounts(s).into_any_element(),
+        })
+}
+
+/// The Claude / Codex switch atop the Accounts page, drawn like the popover's.
+fn product_switch(selected: Product, cx: &mut Context<SettingsRoot>) -> gpui::AnyElement {
+    let mut track = div()
+        .flex()
+        .w(px(260.0))
+        .mt_1()
+        .p(px(2.0))
+        .rounded(px(8.0))
+        .bg(c(t().hover));
+    // not ✳, which Windows draws as a colour emoji
+    for (product, label) in [(Product::Claude, "✻ Claude"), (Product::Codex, "◎ Codex")] {
+        let on = product == selected;
+        track = track.child(
+            div()
+                .id(match product {
+                    Product::Claude => "accounts-claude",
+                    Product::Codex => "accounts-codex",
+                })
+                .flex_1()
+                .flex()
+                .justify_center()
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c(if on { t().text } else { t().secondary }))
+                .when(on, |d| d.bg(c(t().group)).shadow_sm())
+                .when(!on, |d| {
+                    d.cursor_pointer().hover(|d| d.text_color(c(t().text)))
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.accounts_product = product;
+                    cx.notify();
+                })),
+        );
+    }
+    track.into_any_element()
+}
+
+fn codex_account_row(acc: &codex::Account, s: &AppState) -> gpui::AnyElement {
+    let key = acc.account_key.clone();
+    let hidden = s.prefs.hidden_codex_accounts.contains(&key);
+    let mut desc = Vec::new();
+    if acc.alias.as_deref().is_some_and(|a| !a.is_empty()) {
+        desc.push(acc.email.clone());
+    }
+    if let Some(p) = &acc.plan {
+        desc.push(codex::plan_label(p));
+    }
+    if acc.active {
+        desc.push(l("current", "aktif").into());
+    }
+    let (k_hide, k_rename, k_remove) = (key.clone(), key.clone(), key.clone());
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_3()
+        .py_2p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(c(t().text))
+                                .child(acc.name().to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(c(t().secondary))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(desc.join(" · ")),
+                        ),
+                )
+                .child(labelled_toggle(
+                    l("Show in menu", "Menüde göster"),
+                    toggle(format!("codex-hide-{key}"), !hidden, move |on, cx| {
+                        crate::set_codex_hidden(cx, k_hide.clone(), !on)
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .ml(px(-6.0))
+                .child(action(
+                    format!("codex-rename-{key}"),
+                    l("Rename", "Yeniden adlandır"),
+                    t().secondary,
+                    move |cx| crate::rename_codex_account(cx, k_rename.clone()),
+                ))
+                .child(div().flex_1())
+                .child(action(
+                    format!("codex-remove-{key}"),
+                    l("Remove", "Kaldır"),
+                    t().danger,
+                    move |cx| crate::remove_codex_account(cx, k_remove.clone()),
+                )),
+        )
+        .into_any_element()
+}
+
+fn codex_accounts(s: &AppState) -> impl IntoElement {
+    let mut rows: Vec<gpui::AnyElement> = Vec::new();
+    if !s.codex_available {
+        rows.push(row(
+            l(
+                "Install codex-auth to see and switch Codex accounts.",
+                "Codex hesaplarını görmek ve geçmek için codex-auth'u kur.",
+            ),
+            None,
+            primary_button(
+                "install-codex-auth",
+                if s.codex_auth_installing {
+                    l("Installing…", "Kuruluyor…")
+                } else {
+                    l("Install", "Kur")
+                },
+                !s.codex_auth_installing,
+                crate::install_codex_auth_clicked,
+            ),
+        ));
+    } else {
+        match &s.codex {
+            Some(list) if !list.accounts.is_empty() => {
+                rows.extend(list.accounts.iter().map(|acc| codex_account_row(acc, s)));
+            }
+            Some(_) => rows.push(row(
+                l("No Codex accounts yet", "Henüz Codex hesabı yok"),
+                Some(l(
+                    "Add the accounts you use with Codex below.",
+                    "Codex ile kullandığın hesapları aşağıdan ekle.",
+                )),
+                div(),
+            )),
+            None => rows.push(row(
+                if s.codex_error.is_some() {
+                    l("Couldn't read Codex accounts", "Codex hesapları okunamadı")
+                } else {
+                    l("Loading…", "Yükleniyor…")
+                },
+                None,
+                div(),
+            )),
+        }
+    }
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .child(heading(l("Codex accounts", "Codex hesapları")))
+        .child(div().text_size(px(11.0)).text_color(c(t().secondary)).mb_2().child(l(
+            "codex-auth keeps these logins. “Show in menu” only hides a row in this app.",
+            "Bu girişleri codex-auth saklar. “Menüde göster” yalnızca bu uygulamadaki satırı gizler.",
+        )));
+    if let Some(e) = &s.codex_error {
+        col = col.child(
+            div()
+                .mb_2()
+                .text_size(px(11.0))
+                .text_color(c(t().danger))
+                .child(e.clone()),
+        );
+    }
+    col.child(group(rows))
+        .child(heading(l("Add an account", "Hesap ekle")))
+        .child(group(vec![row(
+            l("Sign in to another Codex account", "Başka bir Codex hesabına giriş yap"),
+            Some(l(
+                "Opens a terminal that runs `codex-auth login`. You sign in in your browser, and Codex then uses the new account.",
+                "`codex-auth login` çalıştıran bir terminal açar. Tarayıcında giriş yaparsın, ardından Codex yeni hesabı kullanır.",
+            )),
+            primary_button(
+                "add-codex-account",
+                l("Add Codex account…", "Codex hesabı ekle…"),
+                s.codex_available,
+                crate::add_codex_account,
+            ),
+        )]))
+        .child(heading("Codex"))
+        .child(group(vec![row(
+            l("Get Codex quota from OpenAI's servers", "Codex kotasını OpenAI sunucularından al"),
+            Some(l(
+                "Sends your ChatGPT sign-in token to OpenAI's usage service. codex-auth warns this may break OpenAI's terms. Off: read from Codex's own logs.",
+                "ChatGPT giriş anahtarını OpenAI'ın kullanım servisine gönderir. codex-auth bunun OpenAI kurallarına aykırı sayılabileceğini belirtiyor. Kapalıyken Codex'in kendi kayıtlarından okunur.",
+            )),
+            toggle("codex-server-quota", s.prefs.codex_server_quota, crate::set_codex_server_quota),
+        )]))
 }
 
 fn page_autoswitch(s: &AppState) -> impl IntoElement {
@@ -1540,7 +1806,16 @@ impl Render for SettingsRoot {
             Page::General => page_general(&s).into_any_element(),
             Page::MenuBar => page_menubar(&s).into_any_element(),
             Page::Notifications => page_notifications(&s).into_any_element(),
-            Page::Accounts => page_accounts(&s).into_any_element(),
+            Page::Accounts => {
+                // Codex can go away (codex-auth uninstalled): fall back to Claude
+                let product = if s.codex_shown() {
+                    self.accounts_product
+                } else {
+                    Product::Claude
+                };
+                let switch = s.codex_shown().then(|| product_switch(product, cx));
+                page_accounts(&s, product, switch).into_any_element()
+            }
             Page::AutoSwitch => page_autoswitch(&s).into_any_element(),
             Page::About => page_about().into_any_element(),
         };

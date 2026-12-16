@@ -26,6 +26,10 @@ pub enum Owner {
     Account(u32, Arc<str>),
     /// Logged in to a profile with an account cswap doesn't manage.
     Email(Arc<str>),
+    /// A Codex account, by its codex-auth account id; the UI resolves the name.
+    Codex(Arc<str>),
+    /// The folded tail of an account list too long to show whole (usage details).
+    Other,
 }
 
 impl Owner {
@@ -33,14 +37,17 @@ impl Owner {
         match self {
             Owner::Unknown => l("unknown account", "bilinmeyen hesap"),
             Owner::Account(_, e) | Owner::Email(e) => e,
+            Owner::Codex(_) => l("Codex account", "Codex hesabı"),
+            Owner::Other => l("other", "diğer"),
         }
     }
 }
 
 /// Where a projects directory's records come from.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Source {
     /// The profile cswap switches.
+    #[default]
     Default,
     /// A `cswap run` session profile for this account number.
     Session(u32),
