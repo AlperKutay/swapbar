@@ -1559,12 +1559,19 @@ fn page_autoswitch(s: &AppState) -> impl IntoElement {
             col.child(heading(l("Codex", "Codex"))).child(group(vec![
                 row(
                     l("Switch Codex automatically", "Codex'i otomatik değiştir"),
-                    Some(l("After each Codex refresh, Swapbar moves off an account that reaches the threshold below, to the one with the most room left. Codex isn't restarted: sessions started before the switch go on with the old account until they are restarted.", "Swapbar her Codex yenilemesinden sonra aşağıdaki eşiğe gelen hesaptan, en çok kotası kalan hesaba geçer. Codex yeniden başlatılmaz: geçişten önce açılmış oturumlar yeniden açılana kadar eski hesapla devam eder.")),
+                    Some(l("After each Codex refresh, Swapbar moves off an account that reaches the threshold below, to the one with the most room left.", "Swapbar her Codex yenilemesinden sonra aşağıdaki eşiğe gelen hesaptan, en çok kotası kalan hesaba geçer.")),
                     toggle("codex-auto-switch", s.prefs.codex_auto_switch, |on, cx| {
                         crate::update_prefs(cx, |p| p.codex_auto_switch = on);
                         if on {
                             crate::refresh_codex(cx);
                         }
+                    }),
+                ),
+                row(
+                    l("Restart Codex's service after a switch", "Geçişten sonra Codex servisini yeniden başlat"),
+                    Some(l("Codex runs its sessions in a background service that keeps the account it started with, so a switch only takes effect when the service restarts. Swapbar restarts it once no Codex turn is running; open Codex windows reconnect. Applies to every switch, automatic or not.", "Codex oturumlarını, başladığı hesabı tutan bir arka plan servisinde çalıştırır; geçiş ancak servis yeniden başlayınca etkili olur. Swapbar, yürüyen bir Codex işi kalmayınca servisi yeniden başlatır; açık Codex pencereleri yeniden bağlanır. Otomatik ya da elle, her geçişte geçerlidir.")),
+                    toggle("codex-restart-daemon", s.prefs.codex_restart_daemon, |on, cx| {
+                        crate::update_prefs(cx, |p| p.codex_restart_daemon = on)
                     }),
                 ),
                 row(

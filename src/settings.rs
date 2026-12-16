@@ -146,6 +146,9 @@ pub struct Prefs {
     pub codex_auto_switch: bool,
     /// Percent used in the active Codex account's fuller window that triggers a switch.
     pub codex_auto_threshold: f64,
+    /// After a Codex switch, restart Codex's background service once no turn is running,
+    /// so it uses the new login.
+    pub codex_restart_daemon: bool,
 }
 
 impl Default for Prefs {
@@ -182,6 +185,7 @@ impl Default for Prefs {
             hidden_codex_accounts: Vec::new(),
             codex_auto_switch: false,
             codex_auto_threshold: 95.0,
+            codex_restart_daemon: true,
         }
     }
 }

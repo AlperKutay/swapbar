@@ -46,7 +46,7 @@ pub fn codex_home() -> PathBuf {
     }
 }
 
-fn sessions_dir() -> PathBuf {
+pub(crate) fn sessions_dir() -> PathBuf {
     codex_home().join("sessions")
 }
 

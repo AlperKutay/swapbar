@@ -10,6 +10,7 @@ mod assets;
 mod attribution;
 mod budget;
 mod codex;
+mod codex_daemon;
 mod codex_usage;
 mod cswap;
 mod details;
@@ -1389,29 +1390,17 @@ struct CodexAuto {
 }
 
 impl CodexAuto {
-    fn notify(&self, outcome: Result<&codex::DaemonOutcome, &str>, gave_up: bool) {
+    fn notify(&self, end: &CodexEnd) {
         let to = &self.to;
-        let (title, detail) = match outcome {
-            Err(e) => (
-                lf!(
-                    "Codex · Couldn't switch to {to}",
-                    "Codex · {to} hesabına geçilemedi"
-                ),
-                e.to_string(),
-            ),
-            Ok(_) if gave_up => (
-                lf!("Codex · Switched to {to}", "Codex · {to} hesabına geçildi"),
-                l(
-                    "Codex stayed busy; restart Codex to use this account.",
-                    "Codex meşgul kaldı; bu hesabı kullanmak için Codex'i yeniden başlat.",
-                )
-                .to_string(),
-            ),
-            Ok(o) => (
-                lf!("Codex · Switched to {to}", "Codex · {to} hesabına geçildi"),
-                codex_switch_notice(o),
-            ),
+        let title = if end.switched() {
+            lf!("Codex · Switched to {to}", "Codex · {to} hesabına geçildi")
+        } else {
+            lf!(
+                "Codex · Couldn't switch to {to}",
+                "Codex · {to} hesabına geçilemedi"
+            )
         };
+        let detail = end.notice();
         let body = match &self.from {
             Some((name, pct)) => format!(
                 "{} {detail}",
@@ -1611,60 +1600,111 @@ pub fn set_codex_server_quota(on: bool, cx: &mut App) {
     refresh_codex(cx);
 }
 
-const CODEX_RETRY_EVERY: Duration = Duration::from_secs(15);
-const CODEX_RETRY_FOR: Duration = Duration::from_secs(10 * 60);
+/// How often a switch waiting for Codex to finish its work looks again.
+const CODEX_WAIT_EVERY: Duration = Duration::from_secs(15);
+/// How long a switch waits for Codex to finish its work before giving up.
+const CODEX_WAIT_FOR: Duration = Duration::from_secs(2 * 60 * 60);
 
-fn codex_switch_notice(outcome: &codex::DaemonOutcome) -> String {
-    match outcome {
-        codex::DaemonOutcome::Reloaded => l(
-            "Codex now uses this account.",
-            "Codex artık bu hesabı kullanıyor.",
-        ),
-        codex::DaemonOutcome::Other => l(
-            "Restart Codex to use this account.",
-            "Bu hesabı kullanmak için Codex'i yeniden başlat.",
-        ),
-        codex::DaemonOutcome::Deferred => l(
-            "Codex is busy; switching when it finishes…",
-            "Codex meşgul; iş bitince geçilecek…",
-        ),
-    }
-    .to_string()
+/// How a Codex switch ended.
+#[derive(Debug, Clone, PartialEq)]
+enum CodexEnd {
+    /// codex-auth reloaded the login in Codex's service.
+    Reloaded,
+    /// Swapbar restarted Codex's service onto the new login.
+    Restarted,
+    /// Codex's service isn't running: it reads the new login when it starts.
+    NotRunning,
+    /// Restarting is turned off: the service goes on with the old login.
+    RestartOff,
+    /// Codex stayed at work for the whole wait.
+    GaveUp,
+    /// codex-auth couldn't switch.
+    Failed(String),
+    /// The switch landed but the service didn't restart.
+    RestartFailed(String),
 }
 
-/// What a retry loop does after a `codex::switch` call.
+impl CodexEnd {
+    /// Whether codex-auth's active account is the new one.
+    fn switched(&self) -> bool {
+        !matches!(self, CodexEnd::Failed(_))
+    }
+
+    fn notice(&self) -> String {
+        match self {
+            CodexEnd::Reloaded | CodexEnd::Restarted => l(
+                "Codex now uses this account.",
+                "Codex artık bu hesabı kullanıyor.",
+            )
+            .to_string(),
+            CodexEnd::NotRunning => l(
+                "Codex will use this account when it starts.",
+                "Codex açılınca bu hesabı kullanacak.",
+            )
+            .to_string(),
+            CodexEnd::RestartOff => l(
+                "Codex's background service still uses the previous account: run `codex app-server daemon restart`, or turn on restarting in Settings › Auto-switch.",
+                "Codex'in arka plan servisi hâlâ önceki hesabı kullanıyor: `codex app-server daemon restart` çalıştır ya da Ayarlar › Otomatik geçiş'te yeniden başlatmayı aç.",
+            )
+            .to_string(),
+            CodexEnd::GaveUp => l(
+                "Codex stayed busy for 2 hours, so its service still uses the previous account; switch again later.",
+                "Codex 2 saat meşgul kaldı, servisi hâlâ önceki hesabı kullanıyor; daha sonra tekrar geç.",
+            )
+            .to_string(),
+            CodexEnd::Failed(e) => format!("{}{e}", l("Couldn't switch: ", "Geçilemedi: ")),
+            CodexEnd::RestartFailed(e) => format!(
+                "{}{e}",
+                l(
+                    "Couldn't restart Codex's service: ",
+                    "Codex servisi yeniden başlatılamadı: "
+                )
+            ),
+        }
+    }
+}
+
+/// What a switch does after codex-auth switched but Codex's service kept the old login.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Step {
+enum WaitStep {
     /// The user switched again meanwhile: this switch no longer counts.
     Superseded,
-    /// Landed or failed: nothing to retry.
-    Done,
-    /// Codex is busy: look again later.
+    /// The service isn't running: nothing to restart.
+    NotRunning,
+    /// Codex is idle: restart the service now.
+    Restart,
+    /// Codex is at work: look again later.
     Wait,
-    /// Codex stayed busy for the whole window.
+    /// Codex stayed at work for the whole wait.
     GiveUp,
 }
 
-fn retry_step(
-    outcome: &Result<codex::DaemonOutcome, String>,
+fn wait_step(
     gen_now: u64,
     gen_mine: u64,
     elapsed: Duration,
-) -> Step {
+    service_running: bool,
+    busy: bool,
+) -> WaitStep {
     if gen_now != gen_mine {
-        Step::Superseded
-    } else if !matches!(outcome, Ok(codex::DaemonOutcome::Deferred)) {
-        Step::Done
-    } else if elapsed >= CODEX_RETRY_FOR {
-        Step::GiveUp
+        WaitStep::Superseded
+    } else if !service_running {
+        WaitStep::NotRunning
+    } else if !busy {
+        WaitStep::Restart
+    } else if elapsed >= CODEX_WAIT_FOR {
+        WaitStep::GiveUp
     } else {
-        Step::Wait
+        WaitStep::Wait
     }
 }
 
-/// Switch Codex to `account_key`. A busy Codex defers the daemon's reload, so the switch
-/// is retried every 15 s for up to 10 minutes, until it lands or the user picks another.
-/// Refused while a switch process runs, as `switch_account` is while `switching` is set.
+/// Switch Codex to `account_key`. codex-auth switches the login at once; Codex's service
+/// keeps the old one until it restarts (codex-auth's in-place reload isn't implemented by
+/// Codex), so with `codex_restart_daemon` on Swapbar restarts it as soon as no Codex turn
+/// is running, looking every 15 s for up to 2 hours, unless the user picks another account
+/// meanwhile. Refused while a switch process runs, as `switch_account` is while
+/// `switching` is set.
 pub fn switch_codex(cx: &mut App, account_key: String) {
     switch_codex_with(cx, account_key, None);
 }
@@ -1675,6 +1715,7 @@ fn switch_codex_with(cx: &mut App, account_key: String, auto: Option<CodexAuto>)
     if state.read(cx).codex_switch_running {
         return;
     }
+    let restart_on = state.read(cx).prefs.codex_restart_daemon;
     let gen_mine = state.update(cx, |s, cx| {
         s.codex_switch_gen += 1;
         s.codex_switch_running = true;
@@ -1684,80 +1725,75 @@ fn switch_codex_with(cx: &mut App, account_key: String, auto: Option<CodexAuto>)
         s.codex_switch_gen
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let started = Instant::now();
-        let mut first = true;
-        loop {
-            if !first {
-                // claim the process slot, unless the user moved on during the wait
-                let go = state
-                    .update(cx, |s, _| {
-                        let go = s.codex_switch_gen == gen_mine && !s.codex_switch_running;
-                        if go {
-                            s.codex_switch_running = true;
+        let key = account_key.clone();
+        let result = cx
+            .background_executor()
+            .spawn(async move { codex::switch(&key) })
+            .await;
+        let _ = state.update(cx, |s, _| s.codex_switch_running = false);
+        let end = match result {
+            Err(e) => Some(CodexEnd::Failed(e)),
+            Ok(codex::DaemonOutcome::Reloaded) => Some(CodexEnd::Reloaded),
+            Ok(_) if !restart_on => Some(CodexEnd::RestartOff),
+            Ok(_) => None,
+        };
+        let end = match end {
+            Some(end) => end,
+            None => {
+                let started = Instant::now();
+                loop {
+                    let (service_running, busy) = cx
+                        .background_executor()
+                        .spawn(async { (codex_daemon::running(), codex_daemon::busy()) })
+                        .await;
+                    let gen_now = state.read_with(cx, |s, _| s.codex_switch_gen).unwrap_or(0);
+                    match wait_step(gen_now, gen_mine, started.elapsed(), service_running, busy) {
+                        WaitStep::Superseded => return,
+                        WaitStep::NotRunning => break CodexEnd::NotRunning,
+                        WaitStep::GiveUp => break CodexEnd::GaveUp,
+                        WaitStep::Restart => {
+                            let restarted = cx
+                                .background_executor()
+                                .spawn(async { codex_daemon::restart() })
+                                .await;
+                            debug_log(format_args!("codex daemon restart: {restarted:?}"));
+                            break match restarted {
+                                Ok(()) => CodexEnd::Restarted,
+                                Err(e) => CodexEnd::RestartFailed(e),
+                            };
                         }
-                        go
-                    })
-                    .unwrap_or(false);
-                if !go {
-                    return;
-                }
-            }
-            first = false;
-            let key = account_key.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move { codex::switch(&key) })
-                .await;
-            let step = state
-                .update(cx, |s, cx| {
-                    s.codex_switch_running = false;
-                    let step = retry_step(&result, s.codex_switch_gen, gen_mine, started.elapsed());
-                    match step {
-                        Step::Superseded => {}
-                        Step::Done => {
-                            s.codex_switching = None;
-                            s.codex_notice = Some(match &result {
-                                Ok(o) => codex_switch_notice(o),
-                                Err(e) => {
-                                    format!("{}{e}", l("Couldn't switch: ", "Geçilemedi: "))
-                                }
+                        WaitStep::Wait => {
+                            let _ = state.update(cx, |s, cx| {
+                                s.codex_notice = Some(
+                                    l(
+                                        "Codex is busy; switching when the work finishes…",
+                                        "Codex meşgul; iş bitince geçilecek…",
+                                    )
+                                    .to_string(),
+                                );
+                                cx.notify();
                             });
-                        }
-                        Step::Wait => {
-                            s.codex_notice = result.as_ref().ok().map(codex_switch_notice);
-                        }
-                        Step::GiveUp => {
-                            s.codex_switching = None;
-                            s.codex_notice = Some(
-                                l(
-                                    "Codex stayed busy; switch again later.",
-                                    "Codex meşgul kaldı; daha sonra tekrar geç.",
-                                )
-                                .to_string(),
-                            );
+                            cx.background_executor().timer(CODEX_WAIT_EVERY).await;
                         }
                     }
-                    cx.notify();
-                    step
-                })
-                .unwrap_or(Step::Superseded);
-            match step {
-                Step::Superseded => return,
-                Step::Done | Step::GiveUp => {
-                    if let Some(auto) = &auto {
-                        auto.notify(
-                            result.as_ref().map_err(String::as_str),
-                            step == Step::GiveUp,
-                        );
-                    }
-                    let _ = cx.update(refresh_codex);
-                    return;
-                }
-                Step::Wait => {
-                    cx.background_executor().timer(CODEX_RETRY_EVERY).await;
                 }
             }
+        };
+        let current = state
+            .update(cx, |s, cx| {
+                let current = s.codex_switch_gen == gen_mine;
+                if current {
+                    s.codex_switching = None;
+                    s.codex_notice = Some(end.notice());
+                    cx.notify();
+                }
+                current
+            })
+            .unwrap_or(false);
+        if current && let Some(auto) = &auto {
+            auto.notify(&end);
         }
+        let _ = cx.update(refresh_codex);
     })
     .detach();
 }
@@ -2370,15 +2406,15 @@ mod tests {
     }
 
     #[test]
-    fn retry_step_decides_each_outcome() {
-        use codex::DaemonOutcome::*;
+    fn wait_step_decides_each_case() {
         let s = Duration::from_secs;
-        assert_eq!(retry_step(&Ok(Deferred), 2, 2, s(0)), Step::Wait);
-        assert_eq!(retry_step(&Ok(Deferred), 3, 2, s(0)), Step::Superseded);
-        assert_eq!(retry_step(&Ok(Reloaded), 2, 2, s(9)), Step::Done);
-        assert_eq!(retry_step(&Ok(Other), 2, 2, s(9)), Step::Done);
-        assert_eq!(retry_step(&Err("x".into()), 2, 2, s(9)), Step::Done);
-        assert_eq!(retry_step(&Ok(Deferred), 2, 2, s(600)), Step::GiveUp);
+        assert_eq!(wait_step(3, 2, s(0), true, false), WaitStep::Superseded);
+        assert_eq!(wait_step(2, 2, s(0), false, true), WaitStep::NotRunning);
+        assert_eq!(wait_step(2, 2, s(0), true, false), WaitStep::Restart);
+        assert_eq!(wait_step(2, 2, s(0), true, true), WaitStep::Wait);
+        assert_eq!(wait_step(2, 2, s(7200), true, true), WaitStep::GiveUp);
+        // idle at the very end still restarts
+        assert_eq!(wait_step(2, 2, s(7200), true, false), WaitStep::Restart);
     }
 
     #[test]
