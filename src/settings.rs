@@ -142,6 +142,10 @@ pub struct Prefs {
     pub codex_in_title: bool,
     /// Codex `account_key`s hidden from the popover.
     pub hidden_codex_accounts: Vec<String>,
+    /// Switch the Codex account when the active one reaches `codex_auto_threshold`.
+    pub codex_auto_switch: bool,
+    /// Percent used in the active Codex account's fuller window that triggers a switch.
+    pub codex_auto_threshold: f64,
 }
 
 impl Default for Prefs {
@@ -176,6 +180,8 @@ impl Default for Prefs {
             codex_server_quota: false,
             codex_in_title: false,
             hidden_codex_accounts: Vec::new(),
+            codex_auto_switch: false,
+            codex_auto_threshold: 95.0,
         }
     }
 }

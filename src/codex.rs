@@ -187,6 +187,36 @@ pub fn merge_snapshots(
     }
 }
 
+/// How many points more room an automatic switch's target must have than the active
+/// account (cswap's default hysteresis).
+pub const AUTO_HYSTERESIS: f64 = 10.0;
+
+/// Percent used in the fuller window of `acc`, `None` without a reading.
+pub fn used_most(acc: &Account) -> Option<f64> {
+    let u = acc.usage.as_ref()?;
+    [u.primary.as_ref(), u.secondary.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|w| w.used_percent)
+        .reduce(f64::max)
+}
+
+/// The account an automatic switch should move to, by `account_key`: when the active
+/// account's fuller window is at `threshold` or past it, the account with the most room
+/// in its fuller window among those not `hidden`, with a reading, under the threshold and
+/// at least `AUTO_HYSTERESIS` points emptier than the active one.
+pub fn auto_target(list: &AccountList, hidden: &[String], threshold: f64) -> Option<String> {
+    let active = list.active()?;
+    let active_used = used_most(active).filter(|u| *u >= threshold)?;
+    list.accounts
+        .iter()
+        .filter(|a| a.account_key != active.account_key && !hidden.contains(&a.account_key))
+        .filter_map(|a| used_most(a).map(|u| (a, u)))
+        .filter(|(_, u)| *u < threshold && active_used - u >= AUTO_HYSTERESIS)
+        .min_by(|x, y| x.1.total_cmp(&y.1))
+        .map(|(a, _)| a.account_key.clone())
+}
+
 /// When the active account last changed, as far as Swapbar saw: `now` when `active`
 /// differs from `seen`, the active key at the previous load; else `since`. The first load
 /// (`seen` None) keeps `since`, the app's start time.
@@ -809,6 +839,102 @@ mod tests {
         assert_eq!(active_since(Some(&a), Some("b"), 10, 99), 99);
         assert_eq!(active_since(Some(&a), None, 10, 99), 99);
         assert_eq!(active_since(Some(&None), Some("a"), 10, 99), 99);
+    }
+
+    fn auto_list(active_used: Option<f64>, others: &[(&str, Option<f64>)]) -> AccountList {
+        let usage = |used: Option<f64>| {
+            used.map(|u| Usage {
+                source: Some("api".into()),
+                updated_at: Some(1),
+                primary: window(10.0, 300, 1_000),
+                secondary: window(u, 10080, 2_000),
+            })
+        };
+        let mut accounts = vec![Account {
+            account_key: "u::active".into(),
+            email: "active@x.dev".into(),
+            active: true,
+            usage: usage(active_used),
+            ..Default::default()
+        }];
+        for (key, used) in others {
+            accounts.push(Account {
+                account_key: key.to_string(),
+                email: format!("{key}@x.dev"),
+                usage: usage(*used),
+                ..Default::default()
+            });
+        }
+        AccountList {
+            active_account_key: Some("u::active".into()),
+            accounts,
+        }
+    }
+
+    #[test]
+    fn auto_target_ignores_a_reading_another_account_left() {
+        // the new acc-2 carries acc-1's reading (96 % weekly); a roomy acc-3 waits
+        let (mut l, snaps) = switched_but_still_on_acc_1("local");
+        l.accounts.push(Account {
+            account_key: "user-c::acc-3".into(),
+            email: "c@x.dev".into(),
+            usage: Some(Usage {
+                source: Some("local".into()),
+                updated_at: Some(1797270000),
+                primary: window(0.0, 300, 1797280000),
+                secondary: window(5.0, 10080, 1797900000),
+            }),
+            ..Default::default()
+        });
+        // before the log scan the borrowed reading would trigger a switch
+        assert_eq!(auto_target(&l, &[], 95.0).as_deref(), Some("user-c::acc-3"));
+        merge_snapshots(&mut l, &snaps, 1797270410, 1797270200);
+        assert_eq!(auto_target(&l, &[], 95.0), None);
+    }
+
+    #[test]
+    fn auto_target_picks_the_most_room() {
+        let l = auto_list(Some(96.0), &[("u::b", Some(60.0)), ("u::c", Some(30.0))]);
+        assert_eq!(auto_target(&l, &[], 95.0).as_deref(), Some("u::c"));
+    }
+
+    #[test]
+    fn auto_target_waits_for_the_threshold() {
+        let l = auto_list(Some(94.0), &[("u::b", Some(30.0))]);
+        assert_eq!(auto_target(&l, &[], 95.0), None);
+        // the 5-hour window counts too
+        let mut l = auto_list(Some(20.0), &[("u::b", Some(30.0))]);
+        l.accounts[0].usage.as_mut().unwrap().primary = window(97.0, 300, 1_000);
+        assert_eq!(auto_target(&l, &[], 95.0).as_deref(), Some("u::b"));
+    }
+
+    #[test]
+    fn auto_target_needs_a_reading_on_both_sides() {
+        let l = auto_list(None, &[("u::b", Some(30.0))]);
+        assert_eq!(auto_target(&l, &[], 95.0), None);
+        let l = auto_list(Some(99.0), &[("u::b", None)]);
+        assert_eq!(auto_target(&l, &[], 95.0), None);
+    }
+
+    #[test]
+    fn auto_target_skips_hidden_full_and_barely_better_accounts() {
+        let l = auto_list(Some(96.0), &[("u::b", Some(30.0))]);
+        assert_eq!(auto_target(&l, &["u::b".to_string()], 95.0), None);
+        let l = auto_list(Some(99.0), &[("u::b", Some(95.0))]);
+        assert_eq!(auto_target(&l, &[], 95.0), None);
+        // 8 points more room is not enough
+        let l = auto_list(Some(96.0), &[("u::b", Some(88.0))]);
+        assert_eq!(auto_target(&l, &[], 95.0), None);
+    }
+
+    #[test]
+    fn auto_target_counts_a_passed_reset_as_room() {
+        let mut l = auto_list(Some(96.0), &[("u::b", Some(99.0))]);
+        l.accounts[1].usage.as_mut().unwrap().secondary = window(99.0, 10080, 10);
+        merge_snapshots(&mut l, &HashMap::new(), 5_000, 0);
+        // the active one's windows passed too in this list: keep it over the threshold
+        l.accounts[0].usage.as_mut().unwrap().secondary = window(96.0, 10080, 9_000);
+        assert_eq!(auto_target(&l, &[], 95.0).as_deref(), Some("u::b"));
     }
 
     #[test]

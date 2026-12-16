@@ -1554,6 +1554,34 @@ fn page_autoswitch(s: &AppState) -> impl IntoElement {
             Some(l("When the account changes, Claude Code stops each open session and asks whether to continue under the new one, so work waits until someone answers. Swapbar gives Claude Code's \"Continue, and don't ask again\" answer ahead of time for every pair of your cswap accounts. A session's history, including the files Claude read, then goes on under whichever account is in use, and that account's organization admins may be able to read it. Turning this off takes back only the answers Swapbar gave.", "Hesap değişince Claude Code açık her oturumu durdurup yeni hesapla devam edilsin mi diye sorar; cevap gelene kadar iş bekler. Swapbar, cswap'taki her hesap çifti için Claude Code'un \"Continue, and don't ask again\" cevabını önceden verir. Oturumun geçmişi (Claude'un okuduğu dosyalar dahil) o an kullanılan hesapla sürer ve o hesabın organizasyon yöneticileri görebilir. Kapatınca yalnızca Swapbar'ın verdiği cevaplar geri alınır.")),
             toggle("keep-sessions", s.prefs.keep_sessions, |on, cx| crate::set_keep_sessions(cx, on)),
         )]))
+        .when(s.codex_available, |col| {
+            let cur = s.prefs.codex_auto_threshold;
+            col.child(heading(l("Codex", "Codex"))).child(group(vec![
+                row(
+                    l("Switch Codex automatically", "Codex'i otomatik değiştir"),
+                    Some(l("After each Codex refresh, Swapbar moves off an account that reaches the threshold below, to the one with the most room left. Codex isn't restarted: sessions started before the switch go on with the old account until they are restarted.", "Swapbar her Codex yenilemesinden sonra aşağıdaki eşiğe gelen hesaptan, en çok kotası kalan hesaba geçer. Codex yeniden başlatılmaz: geçişten önce açılmış oturumlar yeniden açılana kadar eski hesapla devam eder.")),
+                    toggle("codex-auto-switch", s.prefs.codex_auto_switch, |on, cx| {
+                        crate::update_prefs(cx, |p| p.codex_auto_switch = on);
+                        if on {
+                            crate::refresh_codex(cx);
+                        }
+                    }),
+                ),
+                row(
+                    l("Switch at", "Geçiş eşiği"),
+                    Some(l("Switch when the fuller of the 5h and weekly windows reaches this much used. Click the value to type one.", "5 saatlik ve haftalık pencereden dolu olanı bu kadar kullanılınca geç. Değeri yazmak için üstüne tıkla.")),
+                    editable_stepper(
+                        "codex-threshold",
+                        format!("{}%", cswap::num(cur)),
+                        move |dir, cx| {
+                            let next = step_value(cur, dir, 1.0, 50.0, 100.0);
+                            crate::update_prefs(cx, |p| p.codex_auto_threshold = next);
+                        },
+                        move |cx| crate::edit_codex_threshold(cx, cur),
+                    ),
+                ),
+            ]))
+        })
         .child(heading(l("Thresholds", "Eşikler")))
         .child(div().text_size(px(11.0)).text_color(c(t().secondary)).mb_2().child(l("These are cswap's own settings (`cswap config`). They drive Swapbar's automatic switching and `cswap auto`.", "Bunlar cswap'ın kendi ayarları (`cswap config`); Swapbar'ın otomatik geçişini ve `cswap auto`'yu yönetir.")))
         .child(group(vec![
