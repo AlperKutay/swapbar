@@ -203,14 +203,14 @@ pub fn used_most(acc: &Account) -> Option<f64> {
 
 /// The account an automatic switch should move to, by `account_key`: when the active
 /// account's fuller window is at `threshold` or past it, the account with the most room
-/// in its fuller window among those not `hidden`, with a reading, under the threshold and
-/// at least `AUTO_HYSTERESIS` points emptier than the active one.
-pub fn auto_target(list: &AccountList, hidden: &[String], threshold: f64) -> Option<String> {
+/// in its fuller window among those not `excluded` (Auto-rotation off), with a reading,
+/// under the threshold and at least `AUTO_HYSTERESIS` points emptier than the active one.
+pub fn auto_target(list: &AccountList, excluded: &[String], threshold: f64) -> Option<String> {
     let active = list.active()?;
     let active_used = used_most(active).filter(|u| *u >= threshold)?;
     list.accounts
         .iter()
-        .filter(|a| a.account_key != active.account_key && !hidden.contains(&a.account_key))
+        .filter(|a| a.account_key != active.account_key && !excluded.contains(&a.account_key))
         .filter_map(|a| used_most(a).map(|u| (a, u)))
         .filter(|(_, u)| *u < threshold && active_used - u >= AUTO_HYSTERESIS)
         .min_by(|x, y| x.1.total_cmp(&y.1))
@@ -917,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_target_skips_hidden_full_and_barely_better_accounts() {
+    fn auto_target_skips_excluded_full_and_barely_better_accounts() {
         let l = auto_list(Some(96.0), &[("u::b", Some(30.0))]);
         assert_eq!(auto_target(&l, &["u::b".to_string()], 95.0), None);
         let l = auto_list(Some(99.0), &[("u::b", Some(95.0))]);

@@ -149,6 +149,8 @@ pub struct Prefs {
     /// After a Codex switch, restart Codex's background service once no turn is running,
     /// so it uses the new login.
     pub codex_restart_daemon: bool,
+    /// Codex `account_key`s kept out of automatic switching (never picked as its target).
+    pub codex_auto_off: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -186,6 +188,7 @@ impl Default for Prefs {
             codex_auto_switch: false,
             codex_auto_threshold: 95.0,
             codex_restart_daemon: true,
+            codex_auto_off: Vec::new(),
         }
     }
 }

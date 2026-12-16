@@ -132,7 +132,7 @@ impl Page {
 pub struct SettingsRoot {
     state: Entity<AppState>,
     page: Page,
-    /// Which product's accounts the Accounts page shows.
+    /// Which product the Accounts and Auto-switch pages show.
     accounts_product: Product,
     _subs: Vec<Subscription>,
 }
@@ -1347,7 +1347,9 @@ fn codex_account_row(acc: &codex::Account, s: &AppState) -> gpui::AnyElement {
     if acc.active {
         desc.push(l("current", "aktif").into());
     }
-    let (k_hide, k_rename, k_remove) = (key.clone(), key.clone(), key.clone());
+    let rotating = !s.prefs.codex_auto_off.contains(&key);
+    let (k_hide, k_rotate, k_rename, k_remove) =
+        (key.clone(), key.clone(), key.clone(), key.clone());
     div()
         .flex()
         .flex_col()
@@ -1383,12 +1385,24 @@ fn codex_account_row(acc: &codex::Account, s: &AppState) -> gpui::AnyElement {
                                 .child(desc.join(" · ")),
                         ),
                 )
-                .child(labelled_toggle(
-                    l("Show in menu", "Menüde göster"),
-                    toggle(format!("codex-hide-{key}"), !hidden, move |on, cx| {
-                        crate::set_codex_hidden(cx, k_hide.clone(), !on)
-                    }),
-                )),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .child(labelled_toggle(
+                            l("Show in menu", "Menüde göster"),
+                            toggle(format!("codex-hide-{key}"), !hidden, move |on, cx| {
+                                crate::set_codex_hidden(cx, k_hide.clone(), !on)
+                            }),
+                        ))
+                        .child(labelled_toggle(
+                            l("Auto-rotation", "Otomatik rotasyon"),
+                            toggle(format!("codex-rotate-{key}"), rotating, move |on, cx| {
+                                crate::set_codex_rotation(cx, k_rotate.clone(), on)
+                            }),
+                        )),
+                ),
         )
         .child(
             div()
@@ -1462,8 +1476,8 @@ fn codex_accounts(s: &AppState) -> impl IntoElement {
         .flex_col()
         .child(heading(l("Codex accounts", "Codex hesapları")))
         .child(div().text_size(px(11.0)).text_color(c(t().secondary)).mb_2().child(l(
-            "codex-auth keeps these logins. “Show in menu” only hides a row in this app.",
-            "Bu girişleri codex-auth saklar. “Menüde göster” yalnızca bu uygulamadaki satırı gizler.",
+            "codex-auth keeps these logins. “Show in menu” only hides a row in this app. “Auto-rotation” off keeps the account out of Swapbar's automatic Codex switching (Auto-switch › Codex).",
+            "Bu girişleri codex-auth saklar. “Menüde göster” yalnızca bu uygulamadaki satırı gizler. “Otomatik rotasyon” kapalıysa hesap Swapbar'ın otomatik Codex geçişlerine katılmaz (Otomatik geçiş › Codex).",
         )));
     if let Some(e) = &s.codex_error {
         col = col.child(
@@ -1500,7 +1514,74 @@ fn codex_accounts(s: &AppState) -> impl IntoElement {
         )]))
 }
 
-fn page_autoswitch(s: &AppState) -> impl IntoElement {
+/// Settings › Auto-switch for Codex: Swapbar's own switching through codex-auth.
+fn page_autoswitch_codex(s: &AppState) -> impl IntoElement {
+    let mut col = div().flex().flex_col();
+    if let Some(e) = &s.config_error {
+        col = col.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(c(t().danger))
+                .mt_3()
+                .child(e.clone()),
+        );
+    }
+    col.child({
+            let cur = s.prefs.codex_auto_threshold;
+    div().flex().flex_col().child(heading(l("Codex", "Codex"))).child(group(vec![
+                row(
+                    l("Switch Codex automatically", "Codex'i otomatik değiştir"),
+                    Some(l("After each Codex refresh, Swapbar moves off an account that reaches the threshold below, to the one with the most room left.", "Swapbar her Codex yenilemesinden sonra aşağıdaki eşiğe gelen hesaptan, en çok kotası kalan hesaba geçer.")),
+                    toggle("codex-auto-switch", s.prefs.codex_auto_switch, |on, cx| {
+                        crate::update_prefs(cx, |p| p.codex_auto_switch = on);
+                        if on {
+                            crate::refresh_codex(cx);
+                        }
+                    }),
+                ),
+                row(
+                    l("Restart Codex's service after a switch", "Geçişten sonra Codex servisini yeniden başlat"),
+                    Some(l("Codex runs its sessions in a background service that keeps the account it started with, so a switch only takes effect when the service restarts. Swapbar restarts it once no Codex turn is running; open Codex windows reconnect. Applies to every switch, automatic or not.", "Codex oturumlarını, başladığı hesabı tutan bir arka plan servisinde çalıştırır; geçiş ancak servis yeniden başlayınca etkili olur. Swapbar, yürüyen bir Codex işi kalmayınca servisi yeniden başlatır; açık Codex pencereleri yeniden bağlanır. Otomatik ya da elle, her geçişte geçerlidir.")),
+                    toggle("codex-restart-daemon", s.prefs.codex_restart_daemon, |on, cx| {
+                        crate::update_prefs(cx, |p| p.codex_restart_daemon = on)
+                    }),
+                ),
+                row(
+                    l("Switch at", "Geçiş eşiği"),
+                    Some(l("Switch when the fuller of the 5h and weekly windows reaches this much used. Click the value to type one.", "5 saatlik ve haftalık pencereden dolu olanı bu kadar kullanılınca geç. Değeri yazmak için üstüne tıkla.")),
+                    editable_stepper(
+                        "codex-threshold",
+                        format!("{}%", cswap::num(cur)),
+                        move |dir, cx| {
+                            let next = step_value(cur, dir, 1.0, 50.0, 100.0);
+                            crate::update_prefs(cx, |p| p.codex_auto_threshold = next);
+                        },
+                        move |cx| crate::edit_codex_threshold(cx, cur),
+                    ),
+                ),
+            ]))
+    })
+    .child(div().text_size(px(11.0)).text_color(c(t().secondary)).mt_2().child(l("An account can be kept out of automatic switching in Accounts › Codex (Auto-rotation).", "Bir hesap Hesaplar › Codex sayfasından (Otomatik rotasyon) otomatik geçişin dışında tutulabilir.")))
+}
+
+/// Settings › Auto-switch, for Claude (cswap) or Codex, with the Claude / Codex switch
+/// on top when codex-auth is installed.
+fn page_autoswitch(
+    s: &AppState,
+    product: Product,
+    switch: Option<gpui::AnyElement>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .when_some(switch, |d, sw| d.child(sw))
+        .child(match product {
+            Product::Claude => page_autoswitch_claude(s).into_any_element(),
+            Product::Codex => page_autoswitch_codex(s).into_any_element(),
+        })
+}
+
+fn page_autoswitch_claude(s: &AppState) -> impl IntoElement {
     let list = s.cswap_config.as_ref();
     let strategy = cfg_str(list, "autoswitch.strategy").unwrap_or_else(|| "best".into());
     let model = cfg_str(list, "autoswitch.model").unwrap_or_default();
@@ -1554,41 +1635,6 @@ fn page_autoswitch(s: &AppState) -> impl IntoElement {
             Some(l("When the account changes, Claude Code stops each open session and asks whether to continue under the new one, so work waits until someone answers. Swapbar gives Claude Code's \"Continue, and don't ask again\" answer ahead of time for every pair of your cswap accounts. A session's history, including the files Claude read, then goes on under whichever account is in use, and that account's organization admins may be able to read it. Turning this off takes back only the answers Swapbar gave.", "Hesap değişince Claude Code açık her oturumu durdurup yeni hesapla devam edilsin mi diye sorar; cevap gelene kadar iş bekler. Swapbar, cswap'taki her hesap çifti için Claude Code'un \"Continue, and don't ask again\" cevabını önceden verir. Oturumun geçmişi (Claude'un okuduğu dosyalar dahil) o an kullanılan hesapla sürer ve o hesabın organizasyon yöneticileri görebilir. Kapatınca yalnızca Swapbar'ın verdiği cevaplar geri alınır.")),
             toggle("keep-sessions", s.prefs.keep_sessions, |on, cx| crate::set_keep_sessions(cx, on)),
         )]))
-        .when(s.codex_available, |col| {
-            let cur = s.prefs.codex_auto_threshold;
-            col.child(heading(l("Codex", "Codex"))).child(group(vec![
-                row(
-                    l("Switch Codex automatically", "Codex'i otomatik değiştir"),
-                    Some(l("After each Codex refresh, Swapbar moves off an account that reaches the threshold below, to the one with the most room left.", "Swapbar her Codex yenilemesinden sonra aşağıdaki eşiğe gelen hesaptan, en çok kotası kalan hesaba geçer.")),
-                    toggle("codex-auto-switch", s.prefs.codex_auto_switch, |on, cx| {
-                        crate::update_prefs(cx, |p| p.codex_auto_switch = on);
-                        if on {
-                            crate::refresh_codex(cx);
-                        }
-                    }),
-                ),
-                row(
-                    l("Restart Codex's service after a switch", "Geçişten sonra Codex servisini yeniden başlat"),
-                    Some(l("Codex runs its sessions in a background service that keeps the account it started with, so a switch only takes effect when the service restarts. Swapbar restarts it once no Codex turn is running; open Codex windows reconnect. Applies to every switch, automatic or not.", "Codex oturumlarını, başladığı hesabı tutan bir arka plan servisinde çalıştırır; geçiş ancak servis yeniden başlayınca etkili olur. Swapbar, yürüyen bir Codex işi kalmayınca servisi yeniden başlatır; açık Codex pencereleri yeniden bağlanır. Otomatik ya da elle, her geçişte geçerlidir.")),
-                    toggle("codex-restart-daemon", s.prefs.codex_restart_daemon, |on, cx| {
-                        crate::update_prefs(cx, |p| p.codex_restart_daemon = on)
-                    }),
-                ),
-                row(
-                    l("Switch at", "Geçiş eşiği"),
-                    Some(l("Switch when the fuller of the 5h and weekly windows reaches this much used. Click the value to type one.", "5 saatlik ve haftalık pencereden dolu olanı bu kadar kullanılınca geç. Değeri yazmak için üstüne tıkla.")),
-                    editable_stepper(
-                        "codex-threshold",
-                        format!("{}%", cswap::num(cur)),
-                        move |dir, cx| {
-                            let next = step_value(cur, dir, 1.0, 50.0, 100.0);
-                            crate::update_prefs(cx, |p| p.codex_auto_threshold = next);
-                        },
-                        move |cx| crate::edit_codex_threshold(cx, cur),
-                    ),
-                ),
-            ]))
-        })
         .child(heading(l("Thresholds", "Eşikler")))
         .child(div().text_size(px(11.0)).text_color(c(t().secondary)).mb_2().child(l("These are cswap's own settings (`cswap config`). They drive Swapbar's automatic switching and `cswap auto`.", "Bunlar cswap'ın kendi ayarları (`cswap config`); Swapbar'ın otomatik geçişini ve `cswap auto`'yu yönetir.")))
         .child(group(vec![
@@ -1851,7 +1897,15 @@ impl Render for SettingsRoot {
                 let switch = s.codex_shown().then(|| product_switch(product, cx));
                 page_accounts(&s, product, switch).into_any_element()
             }
-            Page::AutoSwitch => page_autoswitch(&s).into_any_element(),
+            Page::AutoSwitch => {
+                let product = if s.codex_available {
+                    self.accounts_product
+                } else {
+                    Product::Claude
+                };
+                let switch = s.codex_available.then(|| product_switch(product, cx));
+                page_autoswitch(&s, product, switch).into_any_element()
+            }
             Page::About => page_about().into_any_element(),
         };
 

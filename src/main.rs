@@ -1433,11 +1433,8 @@ fn codex_auto_switch(cx: &mut App) {
     let Some(list) = s.codex.as_ref() else {
         return;
     };
-    let Some(target) = codex::auto_target(
-        list,
-        &prefs.hidden_codex_accounts,
-        prefs.codex_auto_threshold,
-    ) else {
+    let Some(target) = codex::auto_target(list, &prefs.codex_auto_off, prefs.codex_auto_threshold)
+    else {
         return;
     };
     let from = list
@@ -1452,6 +1449,16 @@ fn codex_auto_switch(cx: &mut App) {
     debug_log(format_args!("codex auto-switch to {to}"));
     state.update(cx, |s, _| s.codex_auto_last = Some(Instant::now()));
     switch_codex_with(cx, target, Some(CodexAuto { to, from }));
+}
+
+/// Keep a Codex account in automatic switching (`on`) or out of it.
+pub fn set_codex_rotation(cx: &mut App, key: String, on: bool) {
+    update_prefs(cx, |p| {
+        p.codex_auto_off.retain(|k| *k != key);
+        if !on {
+            p.codex_auto_off.push(key);
+        }
+    });
 }
 
 /// Ask for a Codex auto-switch threshold, from 50 to 100 %.
