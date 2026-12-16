@@ -29,6 +29,7 @@ All notable changes to Swapbar. The website shows the same notes at
 ### Fixed
 
 - **Update claude-swap on Windows.** `cswap upgrade` only prints the uv command on Windows, so the **Update** button failed. Swapbar now runs `uv tool upgrade claude-swap` itself there.
+- **A new Codex account showed the old one's quota.** A Codex session or app-server started before a switch keeps spending the account it started on, but codex-auth's local reading went to the account switched to. Swapbar now tells the accounts apart by when their windows reset: the reading stays with the old account, and the new one shows no quota until it is used.
 - **A large transparent window on Windows.** After sleep, a monitor turning off or a game changing the display mode, an empty see-through window could appear, and closing it with Alt+F4 quit Swapbar. It was the hidden window that keeps Swapbar running in the tray; it now stays hidden and ignores Alt+F4.
 
 ## 0.4.1

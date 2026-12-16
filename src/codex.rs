@@ -83,12 +83,51 @@ impl AccountList {
     }
 }
 
-/// Take the active account's newer reading, codex-auth's or Swapbar's own log scan: a
-/// snapshot replaces the windows it has when its `t` is newer than `usage.updated_at` (or
-/// usage is missing) and than `active_since`, when the active account last changed. Logs
-/// are filed under the account a session started on, and after an in-place switch the
-/// session goes on under the new one, so other accounts keep codex-auth's values. Then
-/// every window whose reset time has passed reads as 0 %, `reset_passed`.
+/// How far apart two readings' reset times may be and still be one account's window
+/// (Codex's own readings of one window differ by a second).
+const SAME_WINDOW_SECS: u64 = 60;
+
+/// Whether two readings come from one account's quota: their week windows reset together
+/// (their 5-hour ones when either has no week window). A window starts when its account
+/// is first used, so two accounts' windows don't line up to the minute.
+fn same_quota(
+    a: (&Option<Window>, &Option<Window>),
+    b: (&Option<Window>, &Option<Window>),
+) -> bool {
+    let resets = |w: &Option<Window>| w.as_ref().and_then(|w| w.resets_at);
+    let close = |x: Option<i64>, y: Option<i64>| Some(x?.abs_diff(y?) <= SAME_WINDOW_SECS);
+    close(resets(a.1), resets(b.1))
+        .or_else(|| close(resets(a.0), resets(b.0)))
+        .unwrap_or(false)
+}
+
+fn apply_snapshot(acc: &mut Account, snap: &RateSnapshot) {
+    let usage = acc.usage.get_or_insert_with(Usage::default);
+    if snap.primary.is_some() {
+        usage.primary = snap.primary.clone();
+    }
+    if snap.secondary.is_some() {
+        usage.secondary = snap.secondary.clone();
+    }
+    usage.updated_at = Some(snap.t);
+    usage.source = Some("log".into());
+}
+
+/// Take each account's newer reading, codex-auth's or Swapbar's own log scan. Logs are
+/// filed under the account a session started on (`snaps` is keyed by account id).
+///
+/// - The active account takes its snapshot when its `t` is newer than `usage.updated_at`
+///   (or usage is missing) and than `active_since`, when the active account last changed.
+/// - A session that reloads its login after an in-place switch goes on under the new
+///   account, and its log, filed under the old one, then holds the new one's quota. One
+///   that doesn't reload (a session or app-server started before the switch) keeps
+///   spending the old account. So an inactive account takes its snapshot only when the
+///   snapshot is still its own quota (same window as its last reading, `same_quota`).
+/// - codex-auth's local mode files the newest log reading under the active account,
+///   whoever the session spends. A reading that matches another account's proven
+///   snapshot is that account's, so it is dropped (API readings are kept).
+///
+/// Then every window whose reset time has passed reads as 0 %, `reset_passed`.
 pub fn merge_snapshots(
     list: &mut AccountList,
     snaps: &HashMap<String, RateSnapshot>,
@@ -96,27 +135,44 @@ pub fn merge_snapshots(
     active_since: i64,
 ) {
     let active = list.active_account_key.clone();
+    // the snapshots known to be their owner's quota, by the owner's account key
+    let mut proven: Vec<(String, RateSnapshot)> = Vec::new();
     for acc in &mut list.accounts {
+        let Some(snap) = snaps.get(acc.account_id()) else {
+            continue;
+        };
         let is_active = active.as_deref() == Some(acc.account_key.as_str());
-        if let Some(snap) = snaps.get(acc.account_id()).filter(|_| is_active) {
-            let newer = snap.t > active_since
-                && acc
-                    .usage
-                    .as_ref()
-                    .and_then(|u| u.updated_at)
-                    .is_none_or(|t| snap.t > t);
-            if newer {
-                let usage = acc.usage.get_or_insert_with(Usage::default);
-                if snap.primary.is_some() {
-                    usage.primary = snap.primary.clone();
+        let updated_at = acc.usage.as_ref().and_then(|u| u.updated_at);
+        let newer = updated_at.is_none_or(|t| snap.t > t);
+        if is_active {
+            if snap.t > active_since {
+                if newer {
+                    apply_snapshot(acc, snap);
                 }
-                if snap.secondary.is_some() {
-                    usage.secondary = snap.secondary.clone();
-                }
-                usage.updated_at = Some(snap.t);
-                usage.source = Some("log".into());
+                proven.push((acc.account_key.clone(), snap.clone()));
             }
+        } else if acc.usage.as_ref().is_some_and(|u| {
+            same_quota((&u.primary, &u.secondary), (&snap.primary, &snap.secondary))
+        }) {
+            if newer {
+                apply_snapshot(acc, snap);
+            }
+            proven.push((acc.account_key.clone(), snap.clone()));
         }
+    }
+    for acc in &mut list.accounts {
+        let borrowed = acc.usage.as_ref().is_some_and(|u| {
+            u.source.as_deref() != Some("api")
+                && proven.iter().any(|(owner, s)| {
+                    *owner != acc.account_key
+                        && same_quota((&u.primary, &u.secondary), (&s.primary, &s.secondary))
+                })
+        });
+        if borrowed {
+            acc.usage = None;
+        }
+    }
+    for acc in &mut list.accounts {
         if let Some(usage) = &mut acc.usage {
             for w in [&mut usage.primary, &mut usage.secondary]
                 .into_iter()
@@ -614,6 +670,121 @@ mod tests {
         let mut l = list_at(100);
         merge_snapshots(&mut l, &s, 150, 0);
         assert!(l.accounts[1].usage.is_none());
+    }
+
+    fn window(used: f64, minutes: u32, resets_at: i64) -> Option<Window> {
+        Some(Window {
+            used_percent: used,
+            window_minutes: Some(minutes),
+            resets_at: Some(resets_at),
+            reset_passed: false,
+        })
+    }
+
+    /// acc-1's session goes on spending acc-1 after a switch to a new acc-2: codex-auth
+    /// files the session's newest reading (acc-1's windows) under acc-2.
+    fn switched_but_still_on_acc_1(source: &str) -> (AccountList, HashMap<String, RateSnapshot>) {
+        let mut l = parse_list(LIST).unwrap();
+        l.active_account_key = Some("user-b::acc-2".into());
+        l.accounts[0].active = false;
+        l.accounts[1].active = true;
+        l.accounts[1].usage = Some(Usage {
+            source: Some(source.into()),
+            updated_at: Some(1797270300),
+            // a second off acc-1's: Codex's readings of one window jitter
+            primary: window(30.0, 300, 1797270438),
+            secondary: window(96.0, 10080, 1797799999),
+        });
+        let snaps = HashMap::from([(
+            "acc-1".to_string(),
+            RateSnapshot {
+                t: 1797270400,
+                primary: window(43.0, 300, 1797270437),
+                secondary: window(97.0, 10080, 1797800000),
+            },
+        )]);
+        (l, snaps)
+    }
+
+    #[test]
+    fn session_still_on_the_old_account_counts_for_the_old_one() {
+        let (mut l, snaps) = switched_but_still_on_acc_1("local");
+        merge_snapshots(&mut l, &snaps, 1797270410, 1797270200);
+        let old = l.accounts[0].usage.as_ref().unwrap();
+        assert_eq!(old.primary.as_ref().unwrap().used_percent, 43.0);
+        assert_eq!(old.secondary.as_ref().unwrap().used_percent, 97.0);
+        assert_eq!(old.source.as_deref(), Some("log"));
+        // the new account's reading was acc-1's: it has none of its own yet
+        assert!(l.accounts[1].usage.is_none());
+        // a second merge of the same list changes nothing
+        merge_snapshots(&mut l, &snaps, 1797270410, 1797270200);
+        assert_eq!(
+            l.accounts[0]
+                .usage
+                .as_ref()
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .used_percent,
+            43.0
+        );
+        assert!(l.accounts[1].usage.is_none());
+    }
+
+    #[test]
+    fn api_reading_of_the_new_account_is_kept() {
+        let (mut l, snaps) = switched_but_still_on_acc_1("api");
+        merge_snapshots(&mut l, &snaps, 1797270410, 1797270200);
+        assert_eq!(
+            l.accounts[0]
+                .usage
+                .as_ref()
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .used_percent,
+            43.0
+        );
+        let new = l.accounts[1].usage.as_ref().unwrap();
+        assert_eq!(new.primary.as_ref().unwrap().used_percent, 30.0);
+    }
+
+    #[test]
+    fn reloaded_session_counts_for_the_new_account() {
+        // the session reloaded acc-2's login: the log filed under acc-1 holds acc-2's windows
+        let (mut l, mut snaps) = switched_but_still_on_acc_1("local");
+        let s = snaps.get_mut("acc-1").unwrap();
+        s.primary = window(31.0, 300, 1797280000);
+        s.secondary = window(5.0, 10080, 1797900000);
+        let u = l.accounts[1].usage.as_mut().unwrap();
+        u.primary = window(30.0, 300, 1797280000);
+        u.secondary = window(5.0, 10080, 1797900000);
+        merge_snapshots(&mut l, &snaps, 1797270410, 1797270200);
+        let old = l.accounts[0].usage.as_ref().unwrap();
+        assert_eq!(old.primary.as_ref().unwrap().used_percent, 16.0);
+        assert_eq!(old.source.as_deref(), Some("local"));
+        let new = l.accounts[1].usage.as_ref().unwrap();
+        assert_eq!(new.secondary.as_ref().unwrap().used_percent, 5.0);
+    }
+
+    #[test]
+    fn same_quota_compares_week_windows_first() {
+        let w =
+            |p: i64, s: Option<i64>| (window(1.0, 300, p), s.and_then(|s| window(1.0, 10080, s)));
+        let (ap, as_) = w(100, Some(10_000));
+        let (bp, bs) = w(5_000, Some(10_030));
+        // weeks line up, 5-hour windows don't: one account
+        assert!(same_quota((&ap, &as_), (&bp, &bs)));
+        let (bp, bs) = w(100, Some(20_000));
+        assert!(!same_quota((&ap, &as_), (&bp, &bs)));
+        // no week window on one side: the 5-hour windows decide
+        let (bp, bs) = w(130, None);
+        assert!(same_quota((&ap, &as_), (&bp, &bs)));
+        let (bp, bs) = w(1_000, None);
+        assert!(!same_quota((&ap, &as_), (&bp, &bs)));
+        assert!(!same_quota((&None, &None), (&None, &None)));
     }
 
     #[test]
