@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Tüm Claude hesaplarının kotası tek bakışta, hesap değiştirmek tek tık.<br>
+  Tüm Claude ve Codex hesaplarının kotası tek bakışta, hesap değiştirmek tek tık.<br>
   <a href="https://github.com/realiti4/claude-swap"><code>claude-swap</code></a> (cswap) için macOS menü çubuğu ve Windows sistem tepsisi uygulaması.
 </p>
 
@@ -19,10 +19,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/popover.png" width="864" alt="Açık ve koyu temada Swapbar popover'ı: 5h, 7d ve Fable kota çubuklarıyla dört hesap ve token/maliyet tablosu">
+  <img src="docs/screenshots/popover.png" width="864" alt="Açık ve koyu temada Swapbar popover'ı: Claude / Codex seçimi, 5h, 7d ve Fable kota çubuklarıyla dört Claude hesabı, hesap ve model bazında bugünkü ve 30 günlük maliyet">
 </p>
 
-Swapbar tüm cswap hesaplarının 5h, 7d ve model bazlı (Fable) kotalarını tek bakışta gösterir, tek tıkla hesap değiştirir ve Claude Code transkriptlerinden token ve maliyet özeti çıkarır.
+Swapbar tüm cswap hesaplarının 5h, 7d ve model bazlı (Fable) kotalarını tek bakışta gösterir, tek tıkla hesap değiştirir ve Claude Code transkriptlerinden token ve maliyet özeti çıkarır. [codex-auth](https://github.com/Loongphy/codex-auth) ile aynısını Codex hesaplarınız için de yapar; kullanım ayrıntıları penceresi 90 güne kadar geriye bakar.
 
 ## Özellikler
 
@@ -43,13 +43,27 @@ Swapbar tüm cswap hesaplarının 5h, 7d ve model bazlı (Fable) kotalarını te
 - **Güncelleme kontrolü.** Swapbar açılışta ve 6 saatte bir GitHub'da yeni sürüm arar; yeni sürüm varsa **Download** banner'ı gösterir. PyPI'da yeni bir claude-swap sürümü de arar; **Güncelle** `cswap upgrade` çalıştırır.
 - **Menü çubuğunda kota.** Swapbar ikonunun yanında aktif hesabın kotası `5h` ya da `5h · 7d` olarak, kalan veya kullanılan şeklinde görünür.
 - **Token ve maliyet özeti.** Bugün ve son 30 gün için maliyet, token, istek, output ve cache read toplamları, hesap bazında (cswap'ın geçiş log'u, `cswap run` oturumları ve her profilin giriş yaptığı hesaptan çıkarılır) ve model bazlı maliyet dökümü ve input / cache read / cache write / output dağılım çubuğu.
-- **Türkçe ve İngilizce.** macOS dilini izler; Ayarlar › Genel'den biri seçilebilir.
-- **Açık ve koyu tema.** macOS görünümünü izler; Ayarlar'dan Açık ya da Koyu olarak sabitlenebilir.
+- **Türkçe ve İngilizce.** Sistem dilini izler; Ayarlar › Genel'den biri seçilebilir.
+- **Açık ve koyu tema.** Sistem görünümünü izler; Ayarlar'dan Açık ya da Koyu olarak sabitlenebilir.
 - **Küçük ve yerel.** Rust ve [gpui](https://crates.io/crates/gpui) (Zed'in UI framework'ü). Apple Silicon ve Intel için tek universal binary, yaklaşık 4 MB.
+
+## Codex ve kullanım ayrıntıları
+
+<p align="center">
+  <img src="docs/screenshots/popover-codex.png" width="864" alt="Açık ve koyu temada popover'ın Codex sekmesi: paket etiketleri, 5h ve haftalık kota çubuklarıyla üç Codex hesabı ve OpenAI API fiyatlarıyla Codex kullanımı">
+</p>
+
+**Codex** sekmesi codex-auth'un bildiği hesapları 5h ve haftalık kotalarıyla listeler; geçmek için birine tıklayın. Kullanım bölümü Codex'in kendi kayıtlarını OpenAI'ın API fiyatlarıyla hesaplar.
+
+<p align="center">
+  <img src="docs/screenshots/details.png" alt="Kullanım ayrıntıları penceresi: açık temada Claude, koyu temada Codex; her birinde 30 günlük hesaba göre maliyet, model, hesap ve proje dökümü ve haftanın günü ve saate göre ısı haritası">
+</p>
+
+**Ayrıntılar ›** kullanım ayrıntıları penceresini açar: Bugün, 7, 30 ya da 90 gün için maliyet, token, istek ve cache payı; Claude ya da Codex, hesap ve projeye göre süzülür ve bir önceki dönemle karşılaştırılır.
 
 ## Ayarlar
 
-Popover'daki **Settings…** ile açılır. Tercihler `~/.config/swapbar/settings.json` dosyasında tutulur.
+Popover'daki **Settings…** ile açılır. Tercihler `~/.config/swapbar/settings.json` dosyasında tutulur (Windows'ta `%APPDATA%\Swapbar\settings.json`).
 
 <table>
   <tr>
@@ -66,7 +80,7 @@ Popover'daki **Settings…** ile açılır. Tercihler `~/.config/swapbar/setting
   </tr>
   <tr>
     <td><b>Accounts:</b> hesap ekle, yeniden adlandır (<code>cswap alias</code>), sırala (<code>cswap swap</code>), bozuk girişi yenile, kaldır; her hesabı menüde göster/gizle, otomatik rotasyona dahil et (<code>cswap enable/disable</code>). Codex varsa üstteki Claude / Codex sekme seçimi Codex hesaplarını (<code>codex-auth</code>) gösterir: yeniden adlandırma, kaldırma, ekleme ve Codex kotasını OpenAI sunucularından alma anahtarı.</td>
-    <td><b>Auto-switch:</b> cswap'ın <code>autoswitch.*</code> ayarları (<code>cswap config set</code>), varsayılanlara dönüş. Bu ayarlar yalnızca <code>cswap auto</code> çalışırken etkilidir.</td>
+    <td><b>Auto-switch:</b> cswap'ın <code>autoswitch.*</code> ayarları (<code>cswap config set</code>), varsayılanlara dönüş. <b>Switch automatically</b> açıkken Swapbar her yenilemede bir <code>cswap auto</code> turu çalıştırır; hesap başına geçiş noktası Accounts sayfasında ayarlanır.</td>
   </tr>
 </table>
 

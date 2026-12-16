@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Every Claude account's quota in view, one click to switch.<br>
+  Every Claude and Codex account's quota in view, one click to switch.<br>
   A macOS menu bar app, and a Windows tray app, for <a href="https://github.com/realiti4/claude-swap"><code>claude-swap</code></a> (cswap).
 </p>
 
@@ -19,10 +19,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/popover.png" width="864" alt="Swapbar popover in light and dark mode: four accounts with 5h, 7d and Fable quota bars, and a token and cost table">
+  <img src="docs/screenshots/popover.png" width="864" alt="Swapbar popover in light and dark mode: the Claude / Codex control, four Claude accounts with 5h, 7d and Fable quota bars, and today's and 30-day cost by account and model">
 </p>
 
-Swapbar shows the 5h, 7d and per-model (Fable) quotas of every cswap account at a glance, switches accounts with one click, and summarizes token usage and cost from Claude Code transcripts.
+Swapbar shows the 5h, 7d and per-model (Fable) quotas of every cswap account at a glance, switches accounts with one click, and summarizes token usage and cost from Claude Code transcripts. With [codex-auth](https://github.com/Loongphy/codex-auth) it does the same for your Codex accounts, and a usage details window looks back up to 90 days.
 
 ## Features
 
@@ -43,13 +43,27 @@ Swapbar shows the 5h, 7d and per-model (Fable) quotas of every cswap account at 
 - **Update check.** Swapbar checks GitHub for a new release at launch and every 6 hours and shows a **Download** banner when one is out. It checks PyPI for a new claude-swap too, and **Update** runs `cswap upgrade`.
 - **Quota in the menu bar.** The Swapbar icon is followed by the active account's quota, as `5h` or `5h · 7d`, shown as remaining or used.
 - **Token and cost summary.** Today and 30-day totals for cost, tokens, requests, output and cache reads, cost per account (worked out from cswap's switch log, `cswap run` sessions and each profile's login) and per model, and a bar splitting input, cache read, cache write and output.
-- **English and Turkish.** Follows the macOS language, or pick one in Settings › General.
-- **Light and dark.** Follows the macOS appearance, or set it to Light or Dark in Settings.
+- **English and Turkish.** Follows the system language, or pick one in Settings › General.
+- **Light and dark.** Follows the system appearance, or set it to Light or Dark in Settings.
 - **Small and native.** Rust and [gpui](https://crates.io/crates/gpui) (Zed's UI framework), a universal binary for Apple Silicon and Intel, about 4 MB.
+
+## Codex and usage details
+
+<p align="center">
+  <img src="docs/screenshots/popover-codex.png" width="864" alt="The popover's Codex tab in light and dark mode: three Codex accounts with plan badges, 5h and weekly quota bars, and Codex usage at OpenAI's API prices">
+</p>
+
+The **Codex** tab lists the accounts codex-auth knows, with their 5h and weekly quota; click one to switch. Its Usage section prices Codex's own logs at OpenAI's API rates.
+
+<p align="center">
+  <img src="docs/screenshots/details.png" alt="The usage details window: Claude in light mode and Codex in dark mode, each with 30 days of cost by account, per model, per account and per project, and a weekday and hour heatmap">
+</p>
+
+**Details ›** opens the usage details window: Today, 7, 30 or 90 days of cost, tokens, requests and cache share, for Claude or Codex, filtered by account and project, compared with the period before.
 
 ## Settings
 
-Open **Settings…** from the popover. Preferences are stored in `~/.config/swapbar/settings.json`.
+Open **Settings…** from the popover. Preferences are stored in `~/.config/swapbar/settings.json` (`%APPDATA%\Swapbar\settings.json` on Windows).
 
 <table>
   <tr>
@@ -66,7 +80,7 @@ Open **Settings…** from the popover. Preferences are stored in `~/.config/swap
   </tr>
   <tr>
     <td><b>Accounts:</b> add an account, rename (<code>cswap alias</code>), reorder (<code>cswap swap</code>), sign a broken login in again, remove; show or hide each account in the menu, include it in auto-rotation (<code>cswap enable/disable</code>). With Codex available, a Claude / Codex tab control on top shows your Codex accounts (<code>codex-auth</code>): rename, remove, add, and the toggle for getting Codex quota from OpenAI's servers.</td>
-    <td><b>Auto-switch:</b> cswap's <code>autoswitch.*</code> settings (<code>cswap config set</code>), reset to defaults. These only take effect while <code>cswap auto</code> is running.</td>
+    <td><b>Auto-switch:</b> cswap's <code>autoswitch.*</code> settings (<code>cswap config set</code>), reset to defaults. With <b>Switch automatically</b> on, Swapbar runs a <code>cswap auto</code> round with every refresh; a switch point per account is set on the Accounts page.</td>
   </tr>
 </table>
 
