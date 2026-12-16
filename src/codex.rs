@@ -448,6 +448,19 @@ mod tests {
         );
     }
 
+    /// codex-auth 0.4.1's real reply for a new account with no usage data yet.
+    #[test]
+    fn parses_a_new_account_with_no_usage_yet() {
+        let l = parse_list(
+            r#"{"schema_version":1,"command":"list","active_account_key":"user-abc::79e6","accounts":[{"number":1,"account_key":"user-abc::79e6","email":"a@x.dev","alias":null,"account_name":null,"plan":"plus","auth_mode":"chatgpt","access_token_expires_at":1798062285,"plan_expires_at":1799869028,"active":true,"created_at":1797413437,"last_used_at":1797413437,"usage":{"source":"none","updated_at":null,"primary":null,"secondary":null,"credits":null,"reset_credits":null,"reset_credit":null,"refresh":{"requested":true,"method":"local","status":"no_data","http_status":null,"error_code":null}}}]}"#,
+        )
+        .unwrap();
+        let a = l.active().unwrap();
+        assert_eq!(a.name(), "a@x.dev");
+        let u = a.usage.as_ref().unwrap();
+        assert!(u.primary.is_none() && u.secondary.is_none());
+    }
+
     #[test]
     fn error_document_becomes_its_message() {
         let e = parse_list(

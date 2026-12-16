@@ -97,14 +97,26 @@ fn search_dirs() -> Vec<PathBuf> {
 }
 
 /// Where Node version managers and npm prefixes put global tools (codex-auth, npm), after
-/// the folders above so nothing found before changes: ~/.npm-global/bin, Volta, Bun, the
-/// newest nvm Node and, on macOS, fnm's default Node. Only folders that exist.
+/// the folders above so nothing found before changes: the `prefix` set in ~/.npmrc,
+/// ~/.npm-global/bin, a Node unpacked in ~/.local/node, Volta, Bun, the newest nvm Node
+/// and, on macOS, fnm's default Node. Only folders that exist.
 fn node_dirs(home: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![
+    let mut dirs: Vec<PathBuf> = npmrc_prefix(home)
+        .map(|p| {
+            if cfg!(target_os = "windows") {
+                p
+            } else {
+                p.join("bin")
+            }
+        })
+        .into_iter()
+        .collect();
+    dirs.extend([
         home.join(".npm-global").join("bin"),
+        home.join(".local").join("node").join("bin"),
         home.join(".volta").join("bin"),
         home.join(".bun").join("bin"),
-    ];
+    ]);
     dirs.extend(newest_nvm_bin(
         &home.join(".nvm").join("versions").join("node"),
     ));
@@ -120,6 +132,24 @@ fn node_dirs(home: &Path) -> Vec<PathBuf> {
     }
     dirs.retain(|d| d.is_dir());
     dirs
+}
+
+/// The `prefix=` line of ~/.npmrc, where `npm install -g` puts tools when it is set.
+/// A leading `~/` or `${HOME}/` means the home folder.
+fn npmrc_prefix(home: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(home.join(".npmrc")).ok()?;
+    let value = text.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "prefix").then(|| value.trim().trim_matches('"'))
+    })?;
+    let rest = ["~/", "${HOME}/", "$HOME/"]
+        .iter()
+        .find_map(|p| value.strip_prefix(p));
+    Some(match rest {
+        Some(rest) => home.join(rest),
+        None if !value.is_empty() => PathBuf::from(value),
+        None => return None,
+    })
 }
 
 /// The `bin` of the newest Node under nvm's `versions/node` (`v20.11.1`, ...), by version
@@ -582,6 +612,36 @@ mod tests {
                 versions.join("v20.11.1").join("bin")
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_unpacked_in_local_node_and_npmrc_prefix_are_searched() {
+        let dir = std::env::temp_dir().join(format!("swapbar-npmrc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let local_node = dir.join(".local").join("node").join("bin");
+        std::fs::create_dir_all(&local_node).unwrap();
+        assert_eq!(node_dirs(&dir), vec![local_node.clone()]);
+
+        let prefix = dir.join("npm-prefix");
+        let prefix_bin = if cfg!(target_os = "windows") {
+            prefix.clone()
+        } else {
+            prefix.join("bin")
+        };
+        std::fs::create_dir_all(&prefix_bin).unwrap();
+        std::fs::write(
+            dir.join(".npmrc"),
+            "registry=https://registry.npmjs.org/\nprefix = ~/npm-prefix\n",
+        )
+        .unwrap();
+        assert_eq!(npmrc_prefix(&dir), Some(prefix.clone()));
+        assert_eq!(node_dirs(&dir), vec![prefix_bin, local_node]);
+
+        std::fs::write(dir.join(".npmrc"), "prefix=${HOME}/npm-prefix\n").unwrap();
+        assert_eq!(npmrc_prefix(&dir), Some(prefix));
+        std::fs::write(dir.join(".npmrc"), "registry=x\n").unwrap();
+        assert_eq!(npmrc_prefix(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
