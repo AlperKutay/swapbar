@@ -207,6 +207,32 @@ fn pace_marker(w: Option<&UsageWindow>, mode: PercentMode) -> Option<f64> {
     Some(mode.value(w.expected_pct?) / 100.0)
 }
 
+/// When window `label` runs out at the current pace, if that comes before its reset.
+fn pace_line(
+    label: &str,
+    w: &UsageWindow,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<impl IntoElement + use<>> {
+    let out = advice::runs_out(w, now)?;
+    let at = crate::i18n::time(&advice::local_clock(out, now));
+    let text = match w.clock.as_deref().map(crate::i18n::time) {
+        Some(r) => lf!(
+            "At this pace, {label} runs out around {at}, before its {r} reset",
+            "Bu tempoyla {label}, {r} sıfırlanmasından önce {at} civarında biter"
+        ),
+        None => lf!(
+            "At this pace, {label} runs out around {at}",
+            "Bu tempoyla {label} {at} civarında biter"
+        ),
+    };
+    Some(
+        div()
+            .text_size(px(10.5))
+            .text_color(c(t().warn))
+            .child(text),
+    )
+}
+
 /// One window's bar. `amount` ("$13.50 / $50.00") goes before the reset time.
 fn quota_row(
     label: &str,
@@ -401,6 +427,27 @@ fn suggestion_banner(s: &Suggestion) -> impl IntoElement {
         ),
         l("Switch", "Geç"),
         move |cx| crate::switch_account(cx, number),
+    )
+}
+
+fn codex_suggestion_banner(s: &advice::CodexSuggestion) -> impl IntoElement {
+    let key = s.key.clone();
+    banner(
+        "codex-suggest-switch",
+        "swap",
+        lf!(
+            "Current account has {:.0}% left",
+            "Aktif hesapta %{:.0} kaldı",
+            s.current_headroom
+        ),
+        lf!(
+            "{} has {:.0}% left",
+            "{} hesabında %{:.0} kaldı",
+            s.name,
+            s.headroom
+        ),
+        l("Switch", "Geç"),
+        move |cx| crate::switch_codex(cx, key.clone()),
     )
 }
 
@@ -663,26 +710,7 @@ fn account_row(
     if pace {
         let now = chrono::Utc::now();
         for (label, w) in &windows {
-            let Some(out) = w.and_then(|w| advice::runs_out(w, now)) else {
-                continue;
-            };
-            let at = crate::i18n::time(&advice::local_clock(out, now));
-            let text = match w.and_then(|w| w.clock.as_deref()).map(crate::i18n::time) {
-                Some(r) => lf!(
-                    "At this pace, {label} runs out around {at}, before its {r} reset",
-                    "Bu tempoyla {label}, {r} sıfırlanmasından önce {at} civarında biter"
-                ),
-                None => lf!(
-                    "At this pace, {label} runs out around {at}",
-                    "Bu tempoyla {label} {at} civarında biter"
-                ),
-            };
-            quotas = quotas.child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(c(t().warn))
-                    .child(text),
-            );
+            quotas = quotas.children(w.and_then(|w| pace_line(label, w, now)));
         }
     }
     if !acc.is_api_key()
@@ -971,6 +999,31 @@ fn countdown_parts(resets_at: i64, now: chrono::DateTime<chrono::Utc>) -> (Strin
     (countdown, advice::local_clock(at, now))
 }
 
+/// The share of a Codex window that must have passed before its pace says anything.
+const PACE_FROM: f64 = 0.1;
+
+/// What cswap works out for Claude's windows: the use an even pace would have reached by
+/// `now`, and when the window runs out if it goes on like so far.
+fn set_pace(out: &mut UsageWindow, w: &codex::Window, resets_at: i64, now: i64) {
+    let Some(len) = w.window_minutes.map(|m| f64::from(m) * 60.0) else {
+        return;
+    };
+    let passed = len - (resets_at - now) as f64;
+    if len <= 0.0 || passed < len * PACE_FROM || passed > len {
+        return;
+    }
+    let expected = passed / len * 100.0;
+    let ahead = w.used_percent > expected;
+    out.expected_pct = Some(expected);
+    out.ahead_of_pace = Some(ahead);
+    out.will_last_to_reset = Some(!ahead);
+    if ahead {
+        let left = (100.0 - w.used_percent).max(0.0) * passed / w.used_percent;
+        out.projected_exhaustion_at =
+            chrono::DateTime::from_timestamp(now + left as i64, 0).map(|t| t.to_rfc3339());
+    }
+}
+
 /// A Codex window in the shape `quota_row` draws. A window whose reset has passed reads
 /// as unused, with "reset 14:32" in place of a countdown.
 fn codex_window(w: &codex::Window, now: chrono::DateTime<chrono::Utc>) -> UsageWindow {
@@ -986,6 +1039,7 @@ fn codex_window(w: &codex::Window, now: chrono::DateTime<chrono::Utc>) -> UsageW
         } else {
             out.countdown = Some(countdown);
             out.clock = Some(clock);
+            set_pace(&mut out, w, at, now.timestamp());
         }
     }
     out
@@ -999,6 +1053,8 @@ fn codex_account_row(acc: &codex::Account, state: &AppState, is_last: bool) -> i
         (l("switching…", "geçiliyor…").into(), t().secondary)
     } else if active {
         (l("active", "aktif").into(), t().codex)
+    } else if prefs.codex_auto_off.contains(&key) {
+        (l("paused", "duraklatıldı").into(), t().tertiary)
     } else {
         (String::new(), t().tertiary)
     };
@@ -1055,6 +1111,7 @@ fn codex_account_row(acc: &codex::Account, state: &AppState, is_last: bool) -> i
 
     let now = chrono::Utc::now();
     let usage = acc.usage.as_ref();
+    let pace = prefs.show_pace && active;
     let mut quotas = div().flex().flex_col().gap_0p5().pl(px(15.0));
     for (w, minutes) in [
         (usage.and_then(|u| u.primary.as_ref()), 300),
@@ -1062,7 +1119,37 @@ fn codex_account_row(acc: &codex::Account, state: &AppState, is_last: bool) -> i
     ] {
         let label = codex::window_label(w.and_then(|w| w.window_minutes).unwrap_or(minutes));
         let window = w.map(|w| codex_window(w, now));
-        quotas = quotas.child(quota_row(&label, window.as_ref(), prefs, false, None));
+        quotas = quotas.child(quota_row(&label, window.as_ref(), prefs, pace, None));
+        if pace && let Some(w) = &window {
+            quotas = quotas.children(pace_line(&label, w, now));
+        }
+    }
+    if acc.needs_login() {
+        let k = key.clone();
+        quotas = quotas.child(
+            div()
+                .flex()
+                .gap_1()
+                .text_size(px(10.5))
+                .child(
+                    div()
+                        .text_color(c(t().warn))
+                        .child(l("sign-in expired ·", "giriş süresi doldu ·")),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("codex-relogin-{key}")))
+                        .text_color(c(t().accent))
+                        .cursor_pointer()
+                        .hover(|d| d.opacity(0.8))
+                        .child(l("Sign in again", "Yeniden giriş yap"))
+                        .on_click(move |_, _, cx| {
+                            // not a click on the row, which would switch to the account
+                            cx.stop_propagation();
+                            crate::relogin_codex_account(cx, k.clone());
+                        }),
+                ),
+        );
     }
 
     div()
@@ -1570,7 +1657,17 @@ impl Render for Root {
                     suggestion.as_ref().map(|sg| sg.number),
                     cx,
                 )),
-            Product::Codex => body.child(codex_accounts_section(&s)),
+            Product::Codex => {
+                let suggestion = s
+                    .codex
+                    .as_ref()
+                    .and_then(|l| advice::codex_suggestion(l, &s.prefs))
+                    .filter(|_| s.codex_switching.is_none());
+                body.when_some(suggestion.as_ref(), |d, sg| {
+                    d.child(codex_suggestion_banner(sg))
+                })
+                .child(codex_accounts_section(&s))
+            }
         };
         let body = body.when(show_usage, |d| {
             d.child(div().px_4().py_1().child(hairline()))
@@ -1654,6 +1751,29 @@ mod tests {
         assert_eq!(cd(3600 + 59 * 60 + 30), "1h 59m");
         assert_eq!(cd(45 * 60 + 10), "45m");
         assert_eq!(cd(-600), "0m");
+    }
+
+    #[test]
+    fn a_codex_window_knows_its_pace() {
+        let w = |used, resets_at| codex::Window {
+            used_percent: used,
+            window_minutes: Some(300),
+            resets_at: Some(resets_at),
+            reset_passed: false,
+        };
+        // 2 of 5 hours in, 60 % used: the rest lasts 80 minutes
+        let now = at(100_000);
+        let out = codex_window(&w(60.0, 100_000 + 3 * 3600), now);
+        assert_eq!(out.expected_pct.map(f64::round), Some(40.0));
+        assert_eq!(out.ahead_of_pace, Some(true));
+        assert_eq!(advice::runs_out(&out, now), Some(at(100_000 + 80 * 60)));
+        // slower than an even pace
+        let out = codex_window(&w(30.0, 100_000 + 3 * 3600), now);
+        assert_eq!(out.ahead_of_pace, Some(false));
+        assert_eq!(advice::runs_out(&out, now), None);
+        // too early to tell
+        let out = codex_window(&w(9.0, 100_000 + 5 * 3600 - 600), now);
+        assert_eq!(out.expected_pct, None);
     }
 
     #[test]

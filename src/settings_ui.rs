@@ -1,5 +1,7 @@
 //! Settings window: sidebar + grouped rows, in the style of macOS System Settings.
 
+use std::ops::RangeInclusive;
+
 use gpui::{
     App, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement, Render, SharedString,
     Styled, Subscription, Window, div, prelude::*, px, rgb,
@@ -928,10 +930,18 @@ fn labelled_toggle(label: &str, toggle: impl IntoElement) -> impl IntoElement {
         .child(toggle)
 }
 
-/// Where auto-switch leaves account `n`: its own point (`cswap threshold`), or the global
-/// one, shown as the default.
-fn account_threshold(n: u32, own: Option<f64>, global: f64) -> impl IntoElement {
+/// Where auto-switch leaves an account: its own point (`cswap threshold` for Claude), or
+/// the global one, shown as the default.
+fn account_threshold(
+    id: &str,
+    own: Option<f64>,
+    global: f64,
+    range: RangeInclusive<f64>,
+    set: impl Fn(Option<f64>, &mut App) + Clone + 'static,
+    edit: impl Fn(&mut App) + 'static,
+) -> gpui::AnyElement {
     let cur = own.unwrap_or(global);
+    let reset = set.clone();
     div()
         .flex()
         .items_center()
@@ -943,24 +953,24 @@ fn account_threshold(n: u32, own: Option<f64>, global: f64) -> impl IntoElement 
                 .child(l("Switch at", "Geçiş eşiği")),
         )
         .child(editable_stepper(
-            &format!("acc-threshold-{n}"),
+            &format!("acc-threshold-{id}"),
             format!("{}%", cswap::num(cur)),
             move |dir, cx| {
-                let next = step_value(cur, dir, 1.0, cswap::THRESHOLD_MIN, cswap::THRESHOLD_MAX);
-                crate::set_account_threshold(cx, n, Some(next))
+                let next = step_value(cur, dir, 1.0, *range.start(), *range.end());
+                set(Some(next), cx)
             },
-            move |cx| crate::edit_account_threshold(cx, n, global),
+            edit,
         ))
         .child(match own {
             Some(_) => action(
-                format!("acc-threshold-reset-{n}"),
+                format!("acc-threshold-reset-{id}"),
                 &lf!(
                     "Use default ({}%)",
                     "Varsayılana dön ({}%)",
                     cswap::num(global)
                 ),
                 t().secondary,
-                move |cx| crate::set_account_threshold(cx, n, None),
+                move |cx| reset(None, cx),
             )
             .into_any_element(),
             None => div()
@@ -969,6 +979,7 @@ fn account_threshold(n: u32, own: Option<f64>, global: f64) -> impl IntoElement 
                 .child(l("default", "varsayılan"))
                 .into_any_element(),
         })
+        .into_any_element()
 }
 
 fn account_settings_row(
@@ -1015,7 +1026,14 @@ fn account_settings_row(
     // shown while the account rotates, and whenever it has its own point to clear
     let switch_at = (!acc.is_api_key() && (enabled || acc.threshold.is_some())).then(|| {
         let global = cfg_num(s.cswap_config.as_ref(), "autoswitch.threshold", 90.0);
-        account_threshold(n, acc.threshold, global)
+        account_threshold(
+            &n.to_string(),
+            acc.threshold,
+            global,
+            cswap::THRESHOLD_MIN..=cswap::THRESHOLD_MAX,
+            move |pct, cx| crate::set_account_threshold(cx, n, pct),
+            move |cx| crate::edit_account_threshold(cx, n, global),
+        )
     });
     div()
         .flex()
@@ -1334,7 +1352,13 @@ fn product_switch(selected: Product, cx: &mut Context<SettingsRoot>) -> gpui::An
     track.into_any_element()
 }
 
-fn codex_account_row(acc: &codex::Account, s: &AppState) -> gpui::AnyElement {
+/// A Codex account's row; `i` is its place in the list of `count`.
+fn codex_account_row(
+    acc: &codex::Account,
+    s: &AppState,
+    i: usize,
+    count: usize,
+) -> gpui::AnyElement {
     let key = acc.account_key.clone();
     let hidden = s.prefs.hidden_codex_accounts.contains(&key);
     let mut desc = Vec::new();
@@ -1348,8 +1372,30 @@ fn codex_account_row(acc: &codex::Account, s: &AppState) -> gpui::AnyElement {
         desc.push(l("current", "aktif").into());
     }
     let rotating = !s.prefs.codex_auto_off.contains(&key);
-    let (k_hide, k_rotate, k_rename, k_remove) =
-        (key.clone(), key.clone(), key.clone(), key.clone());
+    let needs_login = acc.needs_login();
+    let own = s.prefs.codex_thresholds.get(&key).copied();
+    // shown while the account rotates, and whenever it has its own point to clear
+    let switch_at = (rotating || own.is_some()).then(|| {
+        let global = s.prefs.codex_auto_threshold;
+        let (k_set, k_edit) = (key.clone(), key.clone());
+        account_threshold(
+            &key,
+            own,
+            global,
+            crate::CODEX_THRESHOLD,
+            move |pct, cx| crate::set_codex_account_threshold(cx, k_set.clone(), pct),
+            move |cx| crate::edit_codex_account_threshold(cx, k_edit.clone(), global),
+        )
+    });
+    // a row's button: its label and what it does with the account's key
+    let button = |id: &str, label: &str, color: u32, f: fn(&mut App, String)| {
+        let k = key.clone();
+        action(format!("codex-{id}-{key}"), label, color, move |cx| {
+            f(cx, k.clone())
+        })
+        .into_any_element()
+    };
+    let (k_hide, k_rotate) = (key.clone(), key.clone());
     div()
         .flex()
         .flex_col()
@@ -1373,7 +1419,7 @@ fn codex_account_row(acc: &codex::Account, s: &AppState) -> gpui::AnyElement {
                             div()
                                 .text_size(px(12.5))
                                 .text_color(c(t().text))
-                                .child(acc.name().to_string()),
+                                .child(format!("{}  {}", i + 1, acc.name())),
                         )
                         .child(
                             div()
@@ -1383,7 +1429,13 @@ fn codex_account_row(acc: &codex::Account, s: &AppState) -> gpui::AnyElement {
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .child(desc.join(" · ")),
-                        ),
+                        )
+                        .when(needs_login, |d| {
+                            d.child(div().text_size(px(10.5)).text_color(c(t().danger)).child(l(
+                                "signed out, sign in again",
+                                "oturum kapandı, yeniden giriş yap",
+                            )))
+                        }),
                 )
                 .child(
                     div()
@@ -1404,24 +1456,51 @@ fn codex_account_row(acc: &codex::Account, s: &AppState) -> gpui::AnyElement {
                         )),
                 ),
         )
+        .when_some(switch_at, |d, line| d.child(line))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_1()
                 .ml(px(-6.0))
-                .child(action(
-                    format!("codex-rename-{key}"),
+                .child(button(
+                    "rename",
                     l("Rename", "Yeniden adlandır"),
                     t().secondary,
-                    move |cx| crate::rename_codex_account(cx, k_rename.clone()),
+                    crate::rename_codex_account,
                 ))
+                .child(button(
+                    "relogin",
+                    l("Sign in again", "Yeniden giriş yap"),
+                    if needs_login {
+                        t().accent
+                    } else {
+                        t().secondary
+                    },
+                    crate::relogin_codex_account,
+                ))
+                .when(i > 0, |d| {
+                    d.child(button(
+                        "up",
+                        l("Move up", "Yukarı taşı"),
+                        t().secondary,
+                        |cx, k| crate::move_codex_account(cx, k, true),
+                    ))
+                })
+                .when(i + 1 < count, |d| {
+                    d.child(button(
+                        "down",
+                        l("Move down", "Aşağı taşı"),
+                        t().secondary,
+                        |cx, k| crate::move_codex_account(cx, k, false),
+                    ))
+                })
                 .child(div().flex_1())
-                .child(action(
-                    format!("codex-remove-{key}"),
+                .child(button(
+                    "remove",
                     l("Remove", "Kaldır"),
                     t().danger,
-                    move |cx| crate::remove_codex_account(cx, k_remove.clone()),
+                    crate::remove_codex_account,
                 )),
         )
         .into_any_element()
@@ -1450,7 +1529,13 @@ fn codex_accounts(s: &AppState) -> impl IntoElement {
     } else {
         match &s.codex {
             Some(list) if !list.accounts.is_empty() => {
-                rows.extend(list.accounts.iter().map(|acc| codex_account_row(acc, s)));
+                let count = list.accounts.len();
+                rows.extend(
+                    list.accounts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, acc)| codex_account_row(acc, s, i, count)),
+                );
             }
             Some(_) => rows.push(row(
                 l("No Codex accounts yet", "Henüz Codex hesabı yok"),
@@ -1476,8 +1561,8 @@ fn codex_accounts(s: &AppState) -> impl IntoElement {
         .flex_col()
         .child(heading(l("Codex accounts", "Codex hesapları")))
         .child(div().text_size(px(11.0)).text_color(c(t().secondary)).mb_2().child(l(
-            "codex-auth keeps these logins. “Show in menu” only hides a row in this app. “Auto-rotation” off keeps the account out of Swapbar's automatic Codex switching (Auto-switch › Codex).",
-            "Bu girişleri codex-auth saklar. “Menüde göster” yalnızca bu uygulamadaki satırı gizler. “Otomatik rotasyon” kapalıysa hesap Swapbar'ın otomatik Codex geçişlerine katılmaz (Otomatik geçiş › Codex).",
+            "codex-auth keeps these logins. “Show in menu” only hides a row in this app. “Auto-rotation” off keeps the account out of Swapbar's automatic Codex switching (Auto-switch › Codex). “Switch at” is the usage at which auto-switch leaves the account; by default it's the one on the Auto-switch page.",
+            "Bu girişleri codex-auth saklar. “Menüde göster” yalnızca bu uygulamadaki satırı gizler. “Otomatik rotasyon” kapalıysa hesap Swapbar'ın otomatik Codex geçişlerine katılmaz (Otomatik geçiş › Codex). “Geçiş eşiği”, otomatik geçişin hesaptan ayrıldığı kullanım oranıdır; varsayılanı Otomatik geçiş sayfasındaki eşiktir.",
         )));
     if let Some(e) = &s.codex_error {
         col = col.child(
@@ -1514,8 +1599,31 @@ fn codex_accounts(s: &AppState) -> impl IntoElement {
         )]))
 }
 
+/// A Codex auto-switch number kept in Swapbar's settings, like `num_setting`.
+fn codex_setting(
+    id: &str,
+    title: &'static str,
+    cur: f64,
+    step: f64,
+    range: RangeInclusive<f64>,
+    unit: &'static str,
+    save: fn(&mut Prefs, f64),
+) -> impl IntoElement {
+    let (min, max) = (*range.start(), *range.end());
+    editable_stepper(
+        id,
+        format!("{}{unit}", cswap::num(cur)),
+        move |dir, cx| {
+            let next = step_value(cur, dir, step, min, max);
+            crate::update_prefs(cx, |p| save(p, next))
+        },
+        move |cx| crate::edit_codex_number(cx, title, cur, range.clone(), unit, save),
+    )
+}
+
 /// Settings › Auto-switch for Codex: Swapbar's own switching through codex-auth.
 fn page_autoswitch_codex(s: &AppState) -> impl IntoElement {
+    let p = &s.prefs;
     let mut col = div().flex().flex_col();
     if let Some(e) = &s.config_error {
         col = col.child(
@@ -1526,42 +1634,79 @@ fn page_autoswitch_codex(s: &AppState) -> impl IntoElement {
                 .child(e.clone()),
         );
     }
-    col.child({
-            let cur = s.prefs.codex_auto_threshold;
-    div().flex().flex_col().child(heading(l("Codex", "Codex"))).child(group(vec![
-                row(
-                    l("Switch Codex automatically", "Codex'i otomatik değiştir"),
-                    Some(l("After each Codex refresh, Swapbar moves off an account that reaches the threshold below, to the one with the most room left.", "Swapbar her Codex yenilemesinden sonra aşağıdaki eşiğe gelen hesaptan, en çok kotası kalan hesaba geçer.")),
-                    toggle("codex-auto-switch", s.prefs.codex_auto_switch, |on, cx| {
-                        crate::update_prefs(cx, |p| p.codex_auto_switch = on);
-                        if on {
-                            crate::refresh_codex(cx);
-                        }
-                    }),
-                ),
-                row(
-                    l("Restart Codex's service after a switch", "Geçişten sonra Codex servisini yeniden başlat"),
-                    Some(l("Codex runs its sessions in a background service that keeps the account it started with, so a switch only takes effect when the service restarts. Swapbar restarts it once no Codex turn is running; open Codex windows reconnect. Applies to every switch, automatic or not.", "Codex oturumlarını, başladığı hesabı tutan bir arka plan servisinde çalıştırır; geçiş ancak servis yeniden başlayınca etkili olur. Swapbar, yürüyen bir Codex işi kalmayınca servisi yeniden başlatır; açık Codex pencereleri yeniden bağlanır. Otomatik ya da elle, her geçişte geçerlidir.")),
-                    toggle("codex-restart-daemon", s.prefs.codex_restart_daemon, |on, cx| {
-                        crate::update_prefs(cx, |p| p.codex_restart_daemon = on)
-                    }),
-                ),
-                row(
-                    l("Switch at", "Geçiş eşiği"),
-                    Some(l("Switch when the fuller of the 5h and weekly windows reaches this much used. Click the value to type one.", "5 saatlik ve haftalık pencereden dolu olanı bu kadar kullanılınca geç. Değeri yazmak için üstüne tıkla.")),
-                    editable_stepper(
-                        "codex-threshold",
-                        format!("{}%", cswap::num(cur)),
-                        move |dir, cx| {
-                            let next = step_value(cur, dir, 1.0, 50.0, 100.0);
-                            crate::update_prefs(cx, |p| p.codex_auto_threshold = next);
-                        },
-                        move |cx| crate::edit_codex_threshold(cx, cur),
-                    ),
-                ),
-            ]))
-    })
-    .child(div().text_size(px(11.0)).text_color(c(t().secondary)).mt_2().child(l("An account can be kept out of automatic switching in Accounts › Codex (Auto-rotation).", "Bir hesap Hesaplar › Codex sayfasından (Otomatik rotasyon) otomatik geçişin dışında tutulabilir.")))
+    let strategy: &'static str = if p.codex_consume_first {
+        "consume-first"
+    } else {
+        "best"
+    };
+    col.child(heading(l("Swapbar", "Swapbar")))
+        .child(group(vec![
+            row(
+                l("Switch Codex automatically", "Codex'i otomatik değiştir"),
+                Some(l("After each Codex refresh, Swapbar moves off an account that reaches the threshold below.", "Swapbar her Codex yenilemesinden sonra, aşağıdaki eşiğe gelen hesaptan ayrılır.")),
+                toggle("codex-auto-switch", p.codex_auto_switch, |on, cx| {
+                    crate::update_prefs(cx, |p| p.codex_auto_switch = on);
+                    if on {
+                        crate::refresh_codex(cx);
+                    }
+                }),
+            ),
+            row(
+                l("Restart Codex's service after a switch", "Geçişten sonra Codex servisini yeniden başlat"),
+                Some(l("Codex runs its sessions in a background service that keeps the account it started with, so a switch only takes effect when the service restarts. Swapbar restarts it once no Codex turn is running; open Codex windows reconnect. Applies to every switch, automatic or not.", "Codex oturumlarını, başladığı hesabı tutan bir arka plan servisinde çalıştırır; geçiş ancak servis yeniden başlayınca etkili olur. Swapbar, yürüyen bir Codex işi kalmayınca servisi yeniden başlatır; açık Codex pencereleri yeniden bağlanır. Otomatik ya da elle, her geçişte geçerlidir.")),
+                toggle("codex-restart-daemon", p.codex_restart_daemon, |on, cx| {
+                    crate::update_prefs(cx, |p| p.codex_restart_daemon = on)
+                }),
+            ),
+            row(
+                l("Continue work the limit stopped", "Limitin durdurduğu işi sürdür"),
+                Some(l("A long Codex turn stays on the old account and can run into its limit. Once the service has restarted on the new account, Swapbar tells those conversations to continue where they left off. The work goes on with the permissions it had. Needs the restart above.", "Uzun süren bir Codex işi eski hesapta kalır ve onun limitine takılabilir. Servis yeni hesapla yeniden başlayınca Swapbar o konuşmalara kaldığı yerden devam etmesini yazar. İş, sahip olduğu izinlerle sürer. Yukarıdaki yeniden başlatma açık olmalı.")),
+                toggle("codex-continue", p.codex_continue, |on, cx| {
+                    crate::update_prefs(cx, |p| p.codex_continue = on)
+                }),
+            ),
+        ]))
+        .child(heading(l("Thresholds", "Eşikler")))
+        .child(group(vec![
+            row(
+                l("Switch at", "Geçiş eşiği"),
+                Some(l("Switch when the fuller of the 5h and weekly windows reaches this much used. Click the value to type one; an account can have its own in Accounts.", "5 saatlik ve haftalık pencereden dolu olanı bu kadar kullanılınca geç. Değeri yazmak için üstüne tıkla; hesaba özel eşik Hesaplar sayfasında.")),
+                codex_setting("codex-threshold", l("Switch at", "Geçiş eşiği"), p.codex_auto_threshold, 1.0, crate::CODEX_THRESHOLD, "%", |p, v| p.codex_auto_threshold = v),
+            ),
+            row(
+                l("Hysteresis", "Histerezis"),
+                Some(l("A target must beat the active account by this many points, unless the active one is used up.", "Hedef hesap aktif hesabı bu kadar puan geçmeli; aktif hesap tamamen bittiyse aranmaz.")),
+                codex_setting("codex-hyst", l("Hysteresis", "Histerezis"), p.codex_auto_hysteresis, 1.0, 0.0..=50.0, "%", |p, v| p.codex_auto_hysteresis = v),
+            ),
+            row(
+                l("Cooldown", "Bekleme süresi"),
+                Some(l("Minimum time between automatic switches, unless the active account is used up.", "Otomatik iki geçiş arasındaki en kısa süre; aktif hesap tamamen bittiyse beklenmez.")),
+                codex_setting("codex-cooldown", l("Cooldown", "Bekleme süresi"), p.codex_auto_cooldown_secs as f64, 60.0, 0.0..=86400.0, "s", |p, v| p.codex_auto_cooldown_secs = v as u64),
+            ),
+        ]))
+        .child(heading(l("Strategy", "Strateji")))
+        .child(group(vec![row(
+            l("Pick the target by", "Hedefi seçerken"),
+            Some(l("best: most headroom · consume-first: soonest weekly reset", "best: en çok boş yer · consume-first: haftalık sıfırlanması en yakın")),
+            segmented("codex-strategy", &["best", "consume-first"], strategy, |m| m, |m, cx| {
+                crate::update_prefs(cx, |p| p.codex_consume_first = m == "consume-first")
+            }),
+        )]))
+        .child(heading(""))
+        .child(group(vec![row(
+            l("Reset auto-switch settings", "Otomatik geçiş ayarlarını sıfırla"),
+            Some(l("Puts the thresholds and the strategy on this page back to their defaults.", "Bu sayfadaki eşikleri ve stratejiyi varsayılana döndürür.")),
+            button("codex-reset-auto", l("Reset to defaults", "Varsayılanlara dön"), true, |cx| {
+                crate::update_prefs(cx, |p| {
+                    let d = Prefs::default();
+                    p.codex_auto_threshold = d.codex_auto_threshold;
+                    p.codex_auto_hysteresis = d.codex_auto_hysteresis;
+                    p.codex_auto_cooldown_secs = d.codex_auto_cooldown_secs;
+                    p.codex_consume_first = d.codex_consume_first;
+                })
+            }),
+        )]))
+        .child(div().text_size(px(11.0)).text_color(c(t().secondary)).mt_2().child(l("An account can be kept out of automatic switching in Accounts › Codex (Auto-rotation).", "Bir hesap Hesaplar › Codex sayfasından (Otomatik rotasyon) otomatik geçişin dışında tutulabilir.")))
 }
 
 /// Settings › Auto-switch, for Claude (cswap) or Codex, with the Claude / Codex switch
@@ -1882,6 +2027,15 @@ impl Render for SettingsRoot {
                     })),
             );
         }
+
+        sidebar = sidebar.child(div().flex_1()).child(
+            div()
+                .px_2()
+                .pb_3()
+                .text_size(px(10.5))
+                .text_color(c(t().tertiary))
+                .child(format!("v{APP_VERSION}")),
+        );
 
         let content: gpui::AnyElement = match page {
             Page::General => page_general(&s).into_any_element(),

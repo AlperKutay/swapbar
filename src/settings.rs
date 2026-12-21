@@ -151,6 +151,19 @@ pub struct Prefs {
     pub codex_restart_daemon: bool,
     /// Codex `account_key`s kept out of automatic switching (never picked as its target).
     pub codex_auto_off: Vec<String>,
+    /// Switch points of single Codex accounts, by `account_key`, in place of
+    /// `codex_auto_threshold`.
+    pub codex_thresholds: std::collections::BTreeMap<String, f64>,
+    /// Codex `account_key`s in the order they are listed; accounts not in it come after.
+    pub codex_order: Vec<String>,
+    /// How many points emptier than the active account a switch's target must be.
+    pub codex_auto_hysteresis: f64,
+    /// Least time between two automatic Codex switches, unless the quota is used up.
+    pub codex_auto_cooldown_secs: u64,
+    /// Pick the target whose weekly window resets soonest, not the emptiest one.
+    pub codex_consume_first: bool,
+    /// After a switch, continue the Codex conversations that the usage limit stopped.
+    pub codex_continue: bool,
 }
 
 impl Default for Prefs {
@@ -189,6 +202,12 @@ impl Default for Prefs {
             codex_auto_threshold: 95.0,
             codex_restart_daemon: true,
             codex_auto_off: Vec::new(),
+            codex_thresholds: Default::default(),
+            codex_order: Vec::new(),
+            codex_auto_hysteresis: 10.0,
+            codex_auto_cooldown_secs: 300,
+            codex_consume_first: false,
+            codex_continue: true,
         }
     }
 }
@@ -198,6 +217,25 @@ fn path() -> PathBuf {
 }
 
 impl Prefs {
+    /// How the Codex auto-switch settings pick a target.
+    pub fn codex_rules(&self) -> crate::codex::AutoRules<'_> {
+        crate::codex::AutoRules {
+            excluded: &self.codex_auto_off,
+            threshold: self.codex_auto_threshold,
+            own: &self.codex_thresholds,
+            hysteresis: self.codex_auto_hysteresis,
+            consume_first: self.codex_consume_first,
+        }
+    }
+
+    /// Drop everything kept about a Codex account that was removed.
+    pub fn forget_codex(&mut self, key: &str) {
+        self.hidden_codex_accounts.retain(|k| k != key);
+        self.codex_auto_off.retain(|k| k != key);
+        self.codex_order.retain(|k| k != key);
+        self.codex_thresholds.remove(key);
+    }
+
     pub fn load() -> Prefs {
         std::fs::read_to_string(path())
             .ok()

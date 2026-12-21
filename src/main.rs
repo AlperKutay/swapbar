@@ -119,6 +119,10 @@ pub struct AppState {
     pub codex_month: Option<Summary>,
     /// When Swapbar last switched Codex accounts on its own.
     pub codex_auto_last: Option<Instant>,
+    /// codex-auth refused that switch.
+    pub codex_auto_failed: bool,
+    /// Turns the usage limit ended that Swapbar already continued, by turn id.
+    pub codex_continued: std::collections::HashSet<String>,
 }
 
 impl AppState {
@@ -171,6 +175,8 @@ impl AppState {
             codex_today: None,
             codex_month: None,
             codex_auto_last: None,
+            codex_auto_failed: false,
+            codex_continued: Default::default(),
         }
     }
 
@@ -1318,6 +1324,7 @@ pub fn refresh_codex(cx: &mut App) {
     let snaps = s.codex_snapshots.clone();
     let seen = s.codex_active_seen.clone();
     let since = s.codex_active_since;
+    let order = s.prefs.codex_order.clone();
     state.update(cx, |s, cx| {
         s.codex_loading = true;
         cx.notify();
@@ -1330,6 +1337,7 @@ pub fn refresh_codex(cx: &mut App) {
                 let logs = codex_usage::logs_present();
                 let result = if available {
                     codex::list(server).map(|mut list| {
+                        codex::sort_accounts(&mut list.accounts, &order);
                         let now = now_secs();
                         let active = list.active_account_key.clone();
                         let since =
@@ -1378,8 +1386,8 @@ pub fn refresh_codex(cx: &mut App) {
     .detach();
 }
 
-/// Least time between two automatic Codex switches.
-const CODEX_AUTO_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+/// Seconds before a refused automatic switch is tried again, whatever the cooldown is.
+const CODEX_FAILED_COOLDOWN: u64 = 300;
 
 /// An automatic Codex switch: the names for its notification, sent once the switch
 /// lands, fails or gives up.
@@ -1390,7 +1398,7 @@ struct CodexAuto {
 }
 
 impl CodexAuto {
-    fn notify(&self, end: &CodexEnd) {
+    fn notify(&self, end: &CodexEnd, detail: &str) {
         let to = &self.to;
         let title = if end.switched() {
             lf!("Codex · Switched to {to}", "Codex · {to} hesabına geçildi")
@@ -1400,13 +1408,12 @@ impl CodexAuto {
                 "Codex · {to} hesabına geçilemedi"
             )
         };
-        let detail = end.notice();
         let body = match &self.from {
             Some((name, pct)) => format!(
                 "{} {detail}",
                 lf!("{name} reached {pct:.0}%.", "{name} %{pct:.0} kullanıldı.")
             ),
-            None => detail,
+            None => detail.to_string(),
         };
         notify::post("codex-auto-switch", &title, &body, None);
     }
@@ -1414,7 +1421,8 @@ impl CodexAuto {
 
 /// With `codex_auto_switch` on, move off an active Codex account that reached its
 /// threshold, to the one `codex::auto_target` picks. Not while a switch runs or retries,
-/// nor within the cooldown of the last attempt. Reading quota from the local logs, not
+/// nor within the cooldown of the last attempt, unless that one worked and the account it
+/// went to is used up already. Reading quota from the local logs, not
 /// before the first log scan: until then the active account can carry a reading that a
 /// session on another account left (`codex::merge_snapshots`).
 fn codex_auto_switch(cx: &mut App) {
@@ -1425,16 +1433,29 @@ fn codex_auto_switch(cx: &mut App) {
         || (!prefs.codex_server_quota && !s.usage_scanned_once)
         || s.codex_switching.is_some()
         || s.codex_switch_running
-        || s.codex_auto_last
-            .is_some_and(|t| t.elapsed() < CODEX_AUTO_COOLDOWN)
     {
         return;
     }
     let Some(list) = s.codex.as_ref() else {
         return;
     };
-    let Some(target) = codex::auto_target(list, &prefs.codex_auto_off, prefs.codex_auto_threshold)
-    else {
+    let used_up = list
+        .active()
+        .and_then(codex::used_most)
+        .is_some_and(|u| u >= 100.0);
+    let cooldown = if s.codex_auto_failed {
+        prefs.codex_auto_cooldown_secs.max(CODEX_FAILED_COOLDOWN)
+    } else if used_up {
+        0
+    } else {
+        prefs.codex_auto_cooldown_secs
+    };
+    if s.codex_auto_last
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(cooldown))
+    {
+        return;
+    }
+    let Some(target) = codex::auto_target(list, &prefs.codex_rules()) else {
         return;
     };
     let from = list
@@ -1461,11 +1482,22 @@ pub fn set_codex_rotation(cx: &mut App, key: String, on: bool) {
     });
 }
 
-/// Ask for a Codex auto-switch threshold, from 50 to 100 %.
-pub fn edit_codex_threshold(cx: &mut App, current: f64) {
+/// The Codex thresholds' range, in percent used.
+pub const CODEX_THRESHOLD: std::ops::RangeInclusive<f64> = 50.0..=100.0;
+
+/// Ask for one of the Codex auto-switch numbers and hand it to `save`.
+pub fn edit_codex_number(
+    cx: &mut App,
+    title: &str,
+    current: f64,
+    range: std::ops::RangeInclusive<f64>,
+    unit: &'static str,
+    save: fn(&mut Prefs, f64),
+) {
+    let (lo, hi) = (cswap::num(*range.start()), cswap::num(*range.end()));
     let alert = dialog::Alert::confirm(
-        l("Switch Codex at", "Codex geçiş eşiği"),
-        l("From 50 to 100%.", "50 ile 100% arası."),
+        title,
+        lf!("From {lo} to {hi}{unit}.", "{lo} ile {hi}{unit} arası."),
         l("Save", "Kaydet"),
     )
     .with_input(cswap::num(current), "");
@@ -1473,16 +1505,120 @@ pub fn edit_codex_threshold(cx: &mut App, current: f64) {
         let Some(text) = answer.filter(|t| !t.trim().is_empty()) else {
             return;
         };
-        match settings_ui::parse_number(&text).filter(|v| (50.0..=100.0).contains(v)) {
-            Some(v) => update_prefs(cx, |p| p.codex_auto_threshold = v),
+        match settings_ui::parse_number(&text).filter(|v| range.contains(v)) {
+            Some(v) => update_prefs(cx, |p| save(p, v)),
             None => {
-                let msg = out_of_range(&text, "50", "100");
+                let msg = out_of_range(&text, &lo, &hi);
                 let state = cx.global::<Globals>().state.clone();
                 state.update(cx, |s, cx| {
                     s.config_error = Some(msg);
                     cx.notify();
                 });
             }
+        }
+    });
+}
+
+/// Give a Codex account its own switch point, or with `None` return it to the global one.
+pub fn set_codex_account_threshold(cx: &mut App, key: String, pct: Option<f64>) {
+    update_prefs(cx, |p| {
+        match pct {
+            Some(v) => p.codex_thresholds.insert(key, v),
+            None => p.codex_thresholds.remove(&key),
+        };
+    });
+}
+
+/// Ask for a Codex account's own switch point. Empty returns it to `global`.
+pub fn edit_codex_account_threshold(cx: &mut App, key: String, global: f64) {
+    let Some(acc) = codex_account(cx, &key) else {
+        return;
+    };
+    let own = cx
+        .global::<Globals>()
+        .state
+        .read(cx)
+        .prefs
+        .codex_thresholds
+        .get(&key)
+        .copied();
+    let (lo, hi, g) = (
+        cswap::num(*CODEX_THRESHOLD.start()),
+        cswap::num(*CODEX_THRESHOLD.end()),
+        cswap::num(global),
+    );
+    let alert = dialog::Alert::confirm(
+        lf!("Switch point for {}", "{} için geçiş eşiği", acc.name()),
+        lf!(
+            "Auto-switch leaves this account when its 5h or weekly window reaches this much used, from {lo} to {hi}%. Leave empty to use the default ({g}%).",
+            "Otomatik geçiş, 5 saatlik ya da haftalık penceresi bu kadar kullanılınca bu hesaptan ayrılır; {lo} ile {hi}% arası. Varsayılanı ({g}%) kullanmak için boş bırak."
+        ),
+        l("Save", "Kaydet"),
+    )
+    .with_input(own.map(cswap::num).unwrap_or_default(), g);
+    dialog::ask(cx, alert, move |answer, cx| {
+        let Some(text) = answer else { return };
+        if text.trim().is_empty() {
+            return set_codex_account_threshold(cx, key, None);
+        }
+        match settings_ui::parse_number(&text).filter(|v| CODEX_THRESHOLD.contains(v)) {
+            Some(v) => set_codex_account_threshold(cx, key, Some(v)),
+            None => {
+                let msg = out_of_range(&text, &lo, &hi);
+                let state = cx.global::<Globals>().state.clone();
+                state.update(cx, |s, cx| {
+                    s.codex_error = Some(msg);
+                    cx.notify();
+                });
+            }
+        }
+    });
+}
+
+/// Move a Codex account one place up or down in the lists.
+pub fn move_codex_account(cx: &mut App, key: String, up: bool) {
+    let state = cx.global::<Globals>().state.clone();
+    let Some(list) = &state.read(cx).codex else {
+        return;
+    };
+    let keys = list
+        .accounts
+        .iter()
+        .map(|a| a.account_key.clone())
+        .collect();
+    let Some(order) = codex::moved(keys, &key, up) else {
+        return;
+    };
+    state.update(cx, |s, _| {
+        if let Some(list) = &mut s.codex {
+            codex::sort_accounts(&mut list.accounts, &order);
+        }
+    });
+    update_prefs(cx, |p| p.codex_order = order);
+}
+
+/// Sign a Codex account in again: the same sign-in as adding one, which codex-auth saves
+/// over the account's old login.
+pub fn relogin_codex_account(cx: &mut App, key: String) {
+    let Some(acc) = codex_account(cx, &key) else {
+        return;
+    };
+    let alert = dialog::Alert::confirm(
+        lf!(
+            "Sign in to {} again?",
+            "{} hesabına yeniden giriş yapılsın mı?",
+            acc.email
+        ),
+        lf!(
+            "A terminal opens and runs `codex-auth login`. Pick {} in the browser; Codex then uses this account.",
+            "`codex-auth login` çalıştıran bir terminal açılır. Tarayıcıda {} hesabını seç; ardından Codex bu hesabı kullanır.",
+            acc.email
+        ),
+        l("Sign in", "Giriş yap"),
+    );
+    dialog::ask(cx, alert, |answer, cx| {
+        if answer.is_some() {
+            add_codex_account(cx);
         }
     });
 }
@@ -1571,17 +1707,7 @@ pub fn remove_codex_account(cx: &mut App, key: String) {
         codex_command(
             cx,
             move || codex::remove(&k),
-            move |cx| {
-                let hidden = &cx
-                    .global::<Globals>()
-                    .state
-                    .read(cx)
-                    .prefs
-                    .hidden_codex_accounts;
-                if hidden.contains(&key) {
-                    update_prefs(cx, |p| p.hidden_codex_accounts.retain(|h| *h != key));
-                }
-            },
+            move |cx| update_prefs(cx, |p| p.forget_codex(&key)),
         );
     });
 }
@@ -1608,9 +1734,15 @@ pub fn set_codex_server_quota(on: bool, cx: &mut App) {
 }
 
 /// How often a switch waiting for Codex to finish its work looks again.
-const CODEX_WAIT_EVERY: Duration = Duration::from_secs(15);
-/// How long a switch waits for Codex to finish its work before giving up.
-const CODEX_WAIT_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+const CODEX_WAIT_EVERY: Duration = Duration::from_secs(5);
+/// How long a switch waits for Codex to finish its work before giving up. The last few
+/// percent of a weekly window can last for hours.
+const CODEX_WAIT_FOR: Duration = Duration::from_secs(12 * 60 * 60);
+/// How long before a switch the usage limit may have stopped a conversation for the
+/// switch to continue it.
+const CODEX_STOPPED_BEFORE: i64 = 15 * 60;
+/// Open Codex windows get this long to reconnect before their conversations go on.
+const CODEX_RECONNECT: Duration = Duration::from_secs(5);
 
 /// How a Codex switch ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -1655,8 +1787,8 @@ impl CodexEnd {
             )
             .to_string(),
             CodexEnd::GaveUp => l(
-                "Codex stayed busy for 2 hours, so its service still uses the previous account; switch again later.",
-                "Codex 2 saat meşgul kaldı, servisi hâlâ önceki hesabı kullanıyor; daha sonra tekrar geç.",
+                "Codex stayed busy for 12 hours, so its service still uses the previous account; switch again later.",
+                "Codex 12 saat meşgul kaldı, servisi hâlâ önceki hesabı kullanıyor; daha sonra tekrar geç.",
             )
             .to_string(),
             CodexEnd::Failed(e) => format!("{}{e}", l("Couldn't switch: ", "Geçilemedi: ")),
@@ -1709,8 +1841,9 @@ fn wait_step(
 /// Switch Codex to `account_key`. codex-auth switches the login at once; Codex's service
 /// keeps the old one until it restarts (codex-auth's in-place reload isn't implemented by
 /// Codex), so with `codex_restart_daemon` on Swapbar restarts it as soon as no Codex turn
-/// is running, looking every 15 s for up to 2 hours, unless the user picks another account
-/// meanwhile. Refused while a switch process runs, as `switch_account` is while
+/// is running, looking every 5 s for up to 12 hours, unless the user picks another account
+/// meanwhile. A turn that keeps running spends the old account; if the usage limit ends
+/// it, `continue_codex` takes it up on the new one. Refused while a switch process runs, as `switch_account` is while
 /// `switching` is set.
 pub fn switch_codex(cx: &mut App, account_key: String) {
     switch_codex_with(cx, account_key, None);
@@ -1723,6 +1856,18 @@ fn switch_codex_with(cx: &mut App, account_key: String, auto: Option<CodexAuto>)
         return;
     }
     let restart_on = state.read(cx).prefs.codex_restart_daemon;
+    let stopped_since = now_secs() - CODEX_STOPPED_BEFORE;
+    let to = codex_account(cx, &account_key)
+        .map(|a| a.name().to_string())
+        .unwrap_or_default();
+    codex_daemon::note(&format!(
+        "switching to {to} ({})",
+        if auto.is_some() {
+            "automatic"
+        } else {
+            "by hand"
+        }
+    ));
     let gen_mine = state.update(cx, |s, cx| {
         s.codex_switch_gen += 1;
         s.codex_switch_running = true;
@@ -1748,11 +1893,18 @@ fn switch_codex_with(cx: &mut App, account_key: String, auto: Option<CodexAuto>)
             Some(end) => end,
             None => {
                 let started = Instant::now();
+                let mut first = true;
                 loop {
+                    // the service is asked at the start and before a restart, not on
+                    // every look at a busy Codex
                     let (service_running, busy) = cx
                         .background_executor()
-                        .spawn(async { (codex_daemon::running(), codex_daemon::busy()) })
+                        .spawn(async move {
+                            let busy = codex_daemon::busy();
+                            ((busy && !first) || codex_daemon::running(), busy)
+                        })
                         .await;
+                    first = false;
                     let gen_now = state.read_with(cx, |s, _| s.codex_switch_gen).unwrap_or(0);
                     match wait_step(gen_now, gen_mine, started.elapsed(), service_running, busy) {
                         WaitStep::Superseded => return,
@@ -1786,23 +1938,102 @@ fn switch_codex_with(cx: &mut App, account_key: String, auto: Option<CodexAuto>)
                 }
             }
         };
+        codex_daemon::note(&format!("switch to {to}: {end:?}"));
+        let mut notice = end.notice();
         let current = state
             .update(cx, |s, cx| {
                 let current = s.codex_switch_gen == gen_mine;
                 if current {
                     s.codex_switching = None;
-                    s.codex_notice = Some(end.notice());
+                    s.codex_notice = Some(notice.clone());
+                    if auto.is_some() {
+                        s.codex_auto_failed = !end.switched();
+                    }
                     cx.notify();
                 }
                 current
             })
             .unwrap_or(false);
+        if current
+            && matches!(end, CodexEnd::Restarted | CodexEnd::Reloaded)
+            && let Some(more) = continue_codex(cx, &state, &account_key, stopped_since).await
+        {
+            notice = format!("{notice} {more}");
+            let _ = state.update(cx, |s, cx| {
+                if s.codex_switch_gen == gen_mine {
+                    s.codex_notice = Some(notice.clone());
+                    cx.notify();
+                }
+            });
+        }
         if current && let Some(auto) = &auto {
-            auto.notify(&end);
+            auto.notify(&end, &notice);
         }
         let _ = cx.update(refresh_codex);
     })
     .detach();
+}
+
+/// Continue the conversations the usage limit stopped since `since`, now that Codex's
+/// service is on `account_key`: each stopped turn once, and none when that account is
+/// used up too. Returns what to add to the switch's notice.
+async fn continue_codex(
+    cx: &mut AsyncApp,
+    state: &Entity<AppState>,
+    account_key: &str,
+    since: i64,
+) -> Option<String> {
+    let go = state
+        .read_with(cx, |s, _| {
+            let used_up = s
+                .codex
+                .as_ref()
+                .and_then(|l| l.accounts.iter().find(|a| a.account_key == account_key))
+                .and_then(codex::used_most)
+                .is_some_and(|u| u >= 100.0);
+            s.prefs.codex_continue && !used_up
+        })
+        .unwrap_or(false);
+    if !go {
+        return None;
+    }
+    let mut stopped = cx
+        .background_executor()
+        .spawn(async move { codex_daemon::stopped_since(since) })
+        .await;
+    let _ = state.update(cx, |s, _| {
+        stopped.retain(|c| s.codex_continued.insert(c.turn.clone()))
+    });
+    if stopped.is_empty() {
+        return None;
+    }
+    cx.background_executor().timer(CODEX_RECONNECT).await;
+    let message = l("Continue where you left off.", "Kaldığın yerden devam et.");
+    let failed = cx
+        .background_executor()
+        .spawn(async move {
+            let mut failed = 0;
+            for c in &stopped {
+                let result = codex_daemon::continue_conversation(c, message);
+                codex_daemon::note(&format!("continue {}: {result:?}", c.thread));
+                failed += usize::from(result.is_err());
+            }
+            failed
+        })
+        .await;
+    Some(if failed == 0 {
+        l(
+            "The work the limit stopped goes on.",
+            "Limitin durdurduğu iş devam ediyor.",
+        )
+        .to_string()
+    } else {
+        l(
+            "Couldn't continue the work the limit stopped: open it in Codex and tell it to go on.",
+            "Limitin durdurduğu iş sürdürülemedi: Codex'te açıp devam etmesini söyle.",
+        )
+        .to_string()
+    })
 }
 
 pub fn refresh_usage(cx: &mut App) {
@@ -2419,9 +2650,10 @@ mod tests {
         assert_eq!(wait_step(2, 2, s(0), false, true), WaitStep::NotRunning);
         assert_eq!(wait_step(2, 2, s(0), true, false), WaitStep::Restart);
         assert_eq!(wait_step(2, 2, s(0), true, true), WaitStep::Wait);
-        assert_eq!(wait_step(2, 2, s(7200), true, true), WaitStep::GiveUp);
+        assert_eq!(wait_step(2, 2, s(7200), true, true), WaitStep::Wait);
+        assert_eq!(wait_step(2, 2, s(43200), true, true), WaitStep::GiveUp);
         // idle at the very end still restarts
-        assert_eq!(wait_step(2, 2, s(7200), true, false), WaitStep::Restart);
+        assert_eq!(wait_step(2, 2, s(43200), true, false), WaitStep::Restart);
     }
 
     #[test]

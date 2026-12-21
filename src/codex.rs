@@ -8,7 +8,7 @@ use crate::i18n::l;
 use crate::lf;
 use crate::setup::{self, Tool};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// One quota window of a Codex account.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -35,6 +35,15 @@ pub struct Usage {
     pub primary: Option<Window>,
     #[serde(default, deserialize_with = "lenient")]
     pub secondary: Option<Window>,
+    /// How codex-auth's last quota request for the account went.
+    #[serde(default, deserialize_with = "lenient")]
+    pub refresh: Option<Refresh>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Refresh {
+    #[serde(default)]
+    pub http_status: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -47,6 +56,9 @@ pub struct Account {
     pub plan: Option<String>,
     #[serde(default)]
     pub active: bool,
+    /// Unix seconds.
+    #[serde(default, deserialize_with = "lenient")]
+    pub access_token_expires_at: Option<i64>,
     #[serde(default, deserialize_with = "lenient")]
     pub usage: Option<Usage>,
 }
@@ -58,6 +70,16 @@ impl Account {
             .as_deref()
             .filter(|a| !a.is_empty())
             .unwrap_or(&self.email)
+    }
+
+    /// OpenAI turned the saved login down (known only with server quota on). A refusal
+    /// after the access token ran out says nothing: Codex renews that one itself.
+    pub fn needs_login(&self) -> bool {
+        let refresh = self.usage.as_ref().and_then(|u| u.refresh.as_ref());
+        refresh.and_then(|r| r.http_status) == Some(401)
+            && self
+                .access_token_expires_at
+                .is_none_or(|t| t > chrono::Utc::now().timestamp())
     }
 
     /// The text after the last `::` of the account key, the whole key if there is none.
@@ -187,10 +209,6 @@ pub fn merge_snapshots(
     }
 }
 
-/// How many points more room an automatic switch's target must have than the active
-/// account (cswap's default hysteresis).
-pub const AUTO_HYSTERESIS: f64 = 10.0;
-
 /// Percent used in the fuller window of `acc`, `None` without a reading.
 pub fn used_most(acc: &Account) -> Option<f64> {
     let u = acc.usage.as_ref()?;
@@ -201,20 +219,85 @@ pub fn used_most(acc: &Account) -> Option<f64> {
         .reduce(f64::max)
 }
 
+/// The settings an automatic switch follows.
+#[derive(Debug, Clone, Copy)]
+pub struct AutoRules<'a> {
+    /// Accounts with Auto-rotation off, never a target.
+    pub excluded: &'a [String],
+    /// Percent used at which an account is left.
+    pub threshold: f64,
+    /// Single accounts' own thresholds, by `account_key`.
+    pub own: &'a BTreeMap<String, f64>,
+    /// How many points emptier than the active account the target must be.
+    pub hysteresis: f64,
+    /// Pick the soonest weekly reset instead of the most room.
+    pub consume_first: bool,
+}
+
+impl AutoRules<'_> {
+    pub fn threshold_for(&self, key: &str) -> f64 {
+        self.own.get(key).copied().unwrap_or(self.threshold)
+    }
+}
+
 /// The account an automatic switch should move to, by `account_key`: when the active
-/// account's fuller window is at `threshold` or past it, the account with the most room
-/// in its fuller window among those not `excluded` (Auto-rotation off), with a reading,
-/// under the threshold and at least `AUTO_HYSTERESIS` points emptier than the active one.
-pub fn auto_target(list: &AccountList, excluded: &[String], threshold: f64) -> Option<String> {
+/// account's fuller window is at its threshold or past it, the account with the most
+/// room in its fuller window (or the soonest weekly reset) among those not excluded,
+/// signed in, with a reading, under their own threshold and at least `hysteresis` points
+/// emptier than the active one. An active account with nothing left can't stay, so any
+/// account under its threshold beats it.
+pub fn auto_target(list: &AccountList, rules: &AutoRules) -> Option<String> {
     let active = list.active()?;
-    let active_used = used_most(active).filter(|u| *u >= threshold)?;
+    let active_used =
+        used_most(active).filter(|u| *u >= rules.threshold_for(&active.account_key))?;
+    let gap = if active_used >= 100.0 {
+        0.0
+    } else {
+        rules.hysteresis
+    };
+    let week_reset = |a: &Account| {
+        let u = a.usage.as_ref();
+        u.and_then(|u| u.secondary.as_ref())
+            .filter(|w| !w.reset_passed)
+            .and_then(|w| w.resets_at)
+            .unwrap_or(i64::MAX)
+    };
     list.accounts
         .iter()
-        .filter(|a| a.account_key != active.account_key && !excluded.contains(&a.account_key))
+        .filter(|a| a.account_key != active.account_key)
+        .filter(|a| !rules.excluded.contains(&a.account_key) && !a.needs_login())
         .filter_map(|a| used_most(a).map(|u| (a, u)))
-        .filter(|(_, u)| *u < threshold && active_used - u >= AUTO_HYSTERESIS)
-        .min_by(|x, y| x.1.total_cmp(&y.1))
+        .filter(|(a, u)| *u < rules.threshold_for(&a.account_key) && active_used - u >= gap)
+        .min_by(|x, y| {
+            let by_room = x.1.total_cmp(&y.1);
+            if rules.consume_first {
+                week_reset(x.0).cmp(&week_reset(y.0)).then(by_room)
+            } else {
+                by_room
+            }
+        })
         .map(|(a, _)| a.account_key.clone())
+}
+
+/// Put the accounts in the user's `order` (account keys); the rest follow as they came.
+pub fn sort_accounts(accounts: &mut [Account], order: &[String]) {
+    accounts.sort_by_key(|a| {
+        order
+            .iter()
+            .position(|k| *k == a.account_key)
+            .unwrap_or(usize::MAX)
+    });
+}
+
+/// `keys` after `key` moves one place up or down; `None` at the end of the list.
+pub fn moved(mut keys: Vec<String>, key: &str, up: bool) -> Option<Vec<String>> {
+    let i = keys.iter().position(|k| k == key)?;
+    let j = if up { i.checked_sub(1)? } else { i + 1 };
+    if j >= keys.len() {
+        return None;
+    }
+    keys.swap(i, j);
+    Some(keys)
 }
 
 /// When the active account last changed, as far as Swapbar saw: `now` when `active`
@@ -724,6 +807,7 @@ mod tests {
             // a second off acc-1's: Codex's readings of one window jitter
             primary: window(30.0, 300, 1797270438),
             secondary: window(96.0, 10080, 1797799999),
+            refresh: None,
         });
         let snaps = HashMap::from([(
             "acc-1".to_string(),
@@ -848,6 +932,7 @@ mod tests {
                 updated_at: Some(1),
                 primary: window(10.0, 300, 1_000),
                 secondary: window(u, 10080, 2_000),
+                refresh: None,
             })
         };
         let mut accounts = vec![Account {
@@ -883,48 +968,135 @@ mod tests {
                 updated_at: Some(1797270000),
                 primary: window(0.0, 300, 1797280000),
                 secondary: window(5.0, 10080, 1797900000),
+                refresh: None,
             }),
             ..Default::default()
         });
         // before the log scan the borrowed reading would trigger a switch
-        assert_eq!(auto_target(&l, &[], 95.0).as_deref(), Some("user-c::acc-3"));
+        assert_eq!(auto_target(&l, &rules()).as_deref(), Some("user-c::acc-3"));
         merge_snapshots(&mut l, &snaps, 1797270410, 1797270200);
-        assert_eq!(auto_target(&l, &[], 95.0), None);
+        assert_eq!(auto_target(&l, &rules()), None);
+    }
+
+    fn rules() -> AutoRules<'static> {
+        static NONE: BTreeMap<String, f64> = BTreeMap::new();
+        AutoRules {
+            excluded: &[],
+            threshold: 95.0,
+            own: &NONE,
+            hysteresis: 10.0,
+            consume_first: false,
+        }
+    }
+
+    #[test]
+    fn a_used_up_account_is_left_for_any_with_room() {
+        // 9 points apart: under the hysteresis, but the active one can't go on
+        let l = auto_list(Some(100.0), &[("u::b", Some(91.0))]);
+        assert_eq!(auto_target(&l, &rules()).as_deref(), Some("u::b"));
+        let l = auto_list(Some(100.0), &[("u::b", Some(96.0))]);
+        assert_eq!(auto_target(&l, &rules()), None);
+    }
+
+    #[test]
+    fn an_account_has_its_own_threshold() {
+        let own = BTreeMap::from([("u::active".to_string(), 70.0), ("u::b".to_string(), 40.0)]);
+        let r = AutoRules {
+            own: &own,
+            ..rules()
+        };
+        let l = auto_list(Some(75.0), &[("u::b", Some(50.0)), ("u::c", Some(60.0))]);
+        // b is past its own point, c is under the global one
+        assert_eq!(auto_target(&l, &r).as_deref(), Some("u::c"));
+        assert_eq!(auto_target(&l, &rules()), None);
+    }
+
+    #[test]
+    fn consume_first_takes_the_soonest_weekly_reset() {
+        let mut l = auto_list(Some(96.0), &[("u::b", Some(60.0)), ("u::c", Some(30.0))]);
+        l.accounts[1].usage.as_mut().unwrap().secondary = window(60.0, 10080, 5_000);
+        l.accounts[2].usage.as_mut().unwrap().secondary = window(30.0, 10080, 9_000);
+        let r = AutoRules {
+            consume_first: true,
+            ..rules()
+        };
+        assert_eq!(auto_target(&l, &r).as_deref(), Some("u::b"));
+        assert_eq!(auto_target(&l, &rules()).as_deref(), Some("u::c"));
+    }
+
+    #[test]
+    fn a_refused_login_is_no_target() {
+        let mut l = auto_list(Some(96.0), &[("u::b", Some(10.0))]);
+        l.accounts[1].usage.as_mut().unwrap().refresh = Some(Refresh {
+            http_status: Some(401),
+        });
+        assert!(l.accounts[1].needs_login());
+        assert_eq!(auto_target(&l, &rules()), None);
+        // the access token just ran out: Codex renews it
+        l.accounts[1].access_token_expires_at = Some(1_000);
+        assert!(!l.accounts[1].needs_login());
+        assert_eq!(auto_target(&l, &rules()).as_deref(), Some("u::b"));
+    }
+
+    #[test]
+    fn accounts_follow_the_saved_order() {
+        let mut l = auto_list(Some(1.0), &[("u::b", None), ("u::c", None)]);
+        sort_accounts(
+            &mut l.accounts,
+            &["u::c".to_string(), "u::active".to_string()],
+        );
+        let keys: Vec<String> = l.accounts.iter().map(|a| a.account_key.clone()).collect();
+        assert_eq!(keys, ["u::c", "u::active", "u::b"]);
+        assert_eq!(
+            moved(keys.clone(), "u::b", true).unwrap(),
+            ["u::c", "u::b", "u::active"]
+        );
+        assert_eq!(moved(keys.clone(), "u::c", true), None);
+        assert_eq!(moved(keys, "u::b", false), None);
     }
 
     #[test]
     fn auto_target_picks_the_most_room() {
         let l = auto_list(Some(96.0), &[("u::b", Some(60.0)), ("u::c", Some(30.0))]);
-        assert_eq!(auto_target(&l, &[], 95.0).as_deref(), Some("u::c"));
+        assert_eq!(auto_target(&l, &rules()).as_deref(), Some("u::c"));
     }
 
     #[test]
     fn auto_target_waits_for_the_threshold() {
         let l = auto_list(Some(94.0), &[("u::b", Some(30.0))]);
-        assert_eq!(auto_target(&l, &[], 95.0), None);
+        assert_eq!(auto_target(&l, &rules()), None);
         // the 5-hour window counts too
         let mut l = auto_list(Some(20.0), &[("u::b", Some(30.0))]);
         l.accounts[0].usage.as_mut().unwrap().primary = window(97.0, 300, 1_000);
-        assert_eq!(auto_target(&l, &[], 95.0).as_deref(), Some("u::b"));
+        assert_eq!(auto_target(&l, &rules()).as_deref(), Some("u::b"));
     }
 
     #[test]
     fn auto_target_needs_a_reading_on_both_sides() {
         let l = auto_list(None, &[("u::b", Some(30.0))]);
-        assert_eq!(auto_target(&l, &[], 95.0), None);
+        assert_eq!(auto_target(&l, &rules()), None);
         let l = auto_list(Some(99.0), &[("u::b", None)]);
-        assert_eq!(auto_target(&l, &[], 95.0), None);
+        assert_eq!(auto_target(&l, &rules()), None);
     }
 
     #[test]
     fn auto_target_skips_excluded_full_and_barely_better_accounts() {
         let l = auto_list(Some(96.0), &[("u::b", Some(30.0))]);
-        assert_eq!(auto_target(&l, &["u::b".to_string()], 95.0), None);
+        assert_eq!(
+            auto_target(
+                &l,
+                &AutoRules {
+                    excluded: &["u::b".to_string()],
+                    ..rules()
+                }
+            ),
+            None
+        );
         let l = auto_list(Some(99.0), &[("u::b", Some(95.0))]);
-        assert_eq!(auto_target(&l, &[], 95.0), None);
+        assert_eq!(auto_target(&l, &rules()), None);
         // 8 points more room is not enough
         let l = auto_list(Some(96.0), &[("u::b", Some(88.0))]);
-        assert_eq!(auto_target(&l, &[], 95.0), None);
+        assert_eq!(auto_target(&l, &rules()), None);
     }
 
     #[test]
@@ -934,7 +1106,7 @@ mod tests {
         merge_snapshots(&mut l, &HashMap::new(), 5_000, 0);
         // the active one's windows passed too in this list: keep it over the threshold
         l.accounts[0].usage.as_mut().unwrap().secondary = window(96.0, 10080, 9_000);
-        assert_eq!(auto_target(&l, &[], 95.0).as_deref(), Some("u::b"));
+        assert_eq!(auto_target(&l, &rules()).as_deref(), Some("u::b"));
     }
 
     #[test]

@@ -372,7 +372,7 @@ fn said_lately(log: &str, message: &str) -> bool {
 }
 
 /// `log` without its oldest lines, once it is longer than `max` bytes.
-fn trimmed(mut log: String, max: usize) -> String {
+pub(crate) fn trimmed(mut log: String, max: usize) -> String {
     if log.len() > max {
         let mut cut = log.len() - max / 2;
         while !log.is_char_boundary(cut) {

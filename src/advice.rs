@@ -342,6 +342,45 @@ fn codex_headroom(acc: &codex::Account) -> Option<f64> {
         .reduce(f64::min)
 }
 
+/// The other Codex account with the most room, by key, name and percent left: shown in
+/// the menu, in rotation and signed in.
+fn codex_best_other(list: &codex::AccountList, prefs: &Prefs) -> Option<(String, String, f64)> {
+    let active = list.active_account_key.as_deref();
+    list.accounts
+        .iter()
+        .filter(|a| active != Some(a.account_key.as_str()) && !a.needs_login())
+        .filter(|a| {
+            !prefs.codex_auto_off.contains(&a.account_key)
+                && !prefs.hidden_codex_accounts.contains(&a.account_key)
+        })
+        .filter_map(|a| codex_headroom(a).map(|h| (a, h)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(a, h)| (a.account_key.clone(), a.name().to_string(), h))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexSuggestion {
+    pub key: String,
+    pub name: String,
+    pub headroom: f64,
+    pub current_headroom: f64,
+}
+
+/// [`suggestion`] for the Codex accounts.
+pub fn codex_suggestion(list: &codex::AccountList, prefs: &Prefs) -> Option<CodexSuggestion> {
+    let current = codex_headroom(list.active()?)?;
+    if current > prefs.low_quota_pct as f64 {
+        return None;
+    }
+    let (key, name, headroom) = codex_best_other(list, prefs)?;
+    (headroom >= current + MIN_GAIN).then_some(CodexSuggestion {
+        key,
+        name,
+        headroom,
+        current_headroom: current,
+    })
+}
+
 /// Same rules as [`Watch`] for the active Codex account: the first list is a baseline, a
 /// low-quota crossing notifies once per window (its reset time), a recovery notifies once.
 #[derive(Debug, Default)]
@@ -393,13 +432,7 @@ impl CodexWatch {
                     && self.warned.get(&key) != Some(&w.resets_at)
                 {
                     self.warned.insert(key.clone(), w.resets_at);
-                    let most_room = list
-                        .accounts
-                        .iter()
-                        .filter(|a| a.account_key != acc.account_key)
-                        .filter_map(|a| codex_headroom(a).map(|h| (a, h)))
-                        .max_by(|a, b| a.1.total_cmp(&b.1))
-                        .map(|(a, h)| (a.name().to_string(), h));
+                    let most_room = codex_best_other(list, prefs).map(|(_, name, h)| (name, h));
                     events.push(CodexEvent::Low {
                         name: acc.name().to_string(),
                         window: window.clone(),
@@ -940,6 +973,25 @@ mod tests {
             [CodexEvent::Reset { .. }]
         ));
         assert_eq!(w.update(&pair(90.0, 95.0, 2000), &p).len(), 1);
+    }
+
+    #[test]
+    fn codex_suggests_a_roomier_account_once_the_current_is_low() {
+        let l = |a, b| {
+            cx_list(
+                "a",
+                vec![cx_acc("a", "work", a, 1_000), cx_acc("b", "home", b, 2_000)],
+            )
+        };
+        let s = codex_suggestion(&l(90.0, 20.0), &prefs()).unwrap();
+        assert_eq!((s.key.as_str(), s.headroom), ("b", 80.0));
+        assert_eq!(codex_suggestion(&l(50.0, 20.0), &prefs()), None);
+        assert_eq!(codex_suggestion(&l(90.0, 89.0), &prefs()), None);
+        let off = Prefs {
+            codex_auto_off: vec!["b".into()],
+            ..prefs()
+        };
+        assert_eq!(codex_suggestion(&l(90.0, 20.0), &off), None);
     }
 
     #[test]
