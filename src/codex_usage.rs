@@ -6,12 +6,13 @@ use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::attribution::Owner;
 use crate::codex::Window;
 use crate::usage::{
-    LOOKBACK_DAYS, Rec, cache_file, data_dir, hash_key, older_cache_files, read_json, walk,
-    write_json,
+    LOOKBACK_DAYS, PendingSave, Rec, cache_file, data_dir, hash_key, older_cache_files, read_json,
+    walk, write_json,
 };
 
 /// What a log said about an account's quota at time `t` (unix seconds).
@@ -110,6 +111,8 @@ struct Cache {
     version: u32,
     files: BTreeMap<String, CodexEntry>,
     snapshots: HashMap<String, RateSnapshot>,
+    #[serde(skip)]
+    pending: PendingSave,
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
@@ -122,11 +125,12 @@ impl Cache {
                 version: CACHE_VERSION,
                 files: vanished_history(dir),
                 snapshots: HashMap::new(),
+                pending: PendingSave::default(),
             },
         }
     }
-    fn save_in(&self, dir: &Path) {
-        write_json(&cache_file(dir, CACHE_STEM, CACHE_VERSION), self);
+    fn save_in(&self, dir: &Path) -> bool {
+        write_json(&cache_file(dir, CACHE_STEM, CACHE_VERSION), self)
     }
 }
 
@@ -433,6 +437,19 @@ fn mtime_of(md: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+/// Writes the changes the cache on disk does not have yet; for when Swapbar quits,
+/// as in the Claude scanner.
+pub fn flush_cache() {
+    let Ok(mut guard) = CACHE.try_lock() else {
+        return;
+    };
+    if let Some(cache) = guard.as_mut() {
+        let mut pending = std::mem::take(&mut cache.pending);
+        pending.save_now(Instant::now(), || cache.save_in(&data_dir()));
+        cache.pending = pending;
+    }
+}
+
 /// All deduplicated Codex records within the lookback window, and the newest quota seen
 /// per account, refreshed from disk.
 pub fn collect() -> CodexScan {
@@ -481,8 +498,11 @@ pub fn collect() -> CodexScan {
     let before = cache.files.len();
     retain_entries(&mut cache.files, &seen, min_ts);
     if changed || cache.files.len() != before {
-        cache.save_in(&dir);
+        cache.pending.changed();
     }
+    let mut pending = std::mem::take(&mut cache.pending);
+    pending.save_if_due(Instant::now(), || cache.save_in(&dir));
+    cache.pending = pending;
 
     // Cross-file dedup (a resumed session can repeat earlier rows): first file wins.
     let mut out: Vec<Rec> = Vec::new();

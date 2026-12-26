@@ -14,6 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::attribution::{self, Attribution, Owner, Source};
 use crate::pricing::{PriceBook, Rate};
@@ -199,13 +200,49 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
-/// Writes through a temporary file, so a reader never sees half a file.
-pub(crate) fn write_json(path: &Path, value: &impl Serialize) {
+/// Writes through a temporary file, so a reader never sees half a file. Whether it worked.
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> bool {
     let _ = fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
-    if let Ok(text) = serde_json::to_string(value) {
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, text).is_ok() {
-            let _ = fs::rename(tmp, path);
+    let Ok(text) = serde_json::to_string(value) else {
+        return false;
+    };
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).is_ok() && fs::rename(tmp, path).is_ok()
+}
+
+/// How often a changed cache is written. A write is the whole file, many megabytes of it,
+/// and while Claude Code or Codex works every scan finds something new.
+const SAVE_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// Changes in a cache that its file does not have yet. Losing them costs little: the file
+/// knows how far each log was read, and the next launch reads on from there.
+#[derive(Debug, Default)]
+pub(crate) struct PendingSave {
+    dirty: bool,
+    /// the last write of this run; the first change after launch is written at once
+    last: Option<Instant>,
+}
+
+impl PendingSave {
+    pub(crate) fn changed(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Calls `save` when there is something to write and the last write is long enough ago.
+    pub(crate) fn save_if_due(&mut self, now: Instant, save: impl FnOnce() -> bool) {
+        if self
+            .last
+            .is_none_or(|t| now.saturating_duration_since(t) >= SAVE_EVERY)
+        {
+            self.save_now(now, save);
+        }
+    }
+
+    /// Calls `save` when there is something to write. A failed write stays due.
+    pub(crate) fn save_now(&mut self, now: Instant, save: impl FnOnce() -> bool) {
+        if self.dirty && save() {
+            self.dirty = false;
+            self.last = Some(now);
         }
     }
 }
@@ -226,6 +263,8 @@ pub(crate) struct FileEntry {
 struct Cache {
     version: u32,
     files: BTreeMap<String, FileEntry>,
+    #[serde(skip)]
+    pending: PendingSave,
 }
 
 /// An entry as caches up to version 4 wrote it, with every record whole.
@@ -251,11 +290,12 @@ impl Cache {
             _ => Cache {
                 version: CACHE_VERSION,
                 files: vanished_history(dir),
+                pending: PendingSave::default(),
             },
         }
     }
-    fn save_in(&self, dir: &Path) {
-        write_json(&cache_file(dir, CACHE_STEM, CACHE_VERSION), self);
+    fn save_in(&self, dir: &Path) -> bool {
+        write_json(&cache_file(dir, CACHE_STEM, CACHE_VERSION), self)
     }
 }
 
@@ -584,8 +624,11 @@ pub fn collect_records() -> Vec<Rec> {
     let before = cache.files.len();
     retain_entries(&mut cache.files, &seen, min_ts);
     if changed || cache.files.len() != before {
-        cache.save_in(&dir);
+        cache.pending.changed();
     }
+    let mut pending = std::mem::take(&mut cache.pending);
+    pending.save_if_due(Instant::now(), || cache.save_in(&dir));
+    cache.pending = pending;
 
     // Cross-file dedup: files in sorted path order, first complete row wins.
     let mut out: Vec<Rec> = Vec::new();
@@ -614,6 +657,19 @@ pub fn collect_records() -> Vec<Rec> {
         }
     }
     out
+}
+
+/// Writes the changes the cache on disk does not have yet; for when Swapbar quits. A scan
+/// that is still running is not waited for: the next launch reads the logs again.
+pub fn flush_cache() {
+    let Ok(mut guard) = CACHE.try_lock() else {
+        return;
+    };
+    if let Some(cache) = guard.as_mut() {
+        let mut pending = std::mem::take(&mut cache.pending);
+        pending.save_now(Instant::now(), || cache.save_in(&data_dir()));
+        cache.pending = pending;
+    }
 }
 
 // ---- Aggregation -----------------------------------------------------------
@@ -934,6 +990,70 @@ mod tests {
         assert!(!dir.join("usage-cache.json").exists());
         assert_eq!(Cache::load_in(&dir).files["f"].recs.len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_cache_is_written_at_most_once_per_interval() {
+        let t0 = Instant::now();
+        let mut p = PendingSave::default();
+        let mut writes = 0;
+        // a scan every 2 minutes for an hour, each finding new records
+        for n in 0..30 {
+            p.changed();
+            p.save_if_due(t0 + Duration::from_secs(n * 120), || {
+                writes += 1;
+                true
+            });
+        }
+        // at 0 (a first scan can be a long one, so it is kept at once) and 30 minutes
+        assert_eq!(writes, 2);
+    }
+
+    #[test]
+    fn a_held_back_change_is_written_by_a_later_scan_that_finds_nothing() {
+        let t0 = Instant::now();
+        let mut p = PendingSave::default();
+        p.changed();
+        p.save_if_due(t0, || true);
+        p.changed();
+        p.save_if_due(t0 + Duration::from_secs(120), || panic!("too early"));
+        let mut wrote = false;
+        p.save_if_due(t0 + SAVE_EVERY, || {
+            wrote = true;
+            true
+        });
+        assert!(wrote);
+        p.save_if_due(t0 + SAVE_EVERY * 3, || panic!("nothing left to write"));
+    }
+
+    #[test]
+    fn quitting_writes_only_what_is_held_back() {
+        let t0 = Instant::now();
+        let mut p = PendingSave::default();
+        p.save_now(t0, || panic!("nothing to write"));
+        p.changed();
+        p.save_if_due(t0, || true);
+        p.changed();
+        let mut wrote = false;
+        p.save_now(t0 + Duration::from_secs(1), || {
+            wrote = true;
+            true
+        });
+        assert!(wrote);
+    }
+
+    #[test]
+    fn a_failed_write_is_tried_again_on_the_next_scan() {
+        let t0 = Instant::now();
+        let mut p = PendingSave::default();
+        p.changed();
+        p.save_if_due(t0, || false);
+        let mut wrote = false;
+        p.save_if_due(t0 + Duration::from_secs(120), || {
+            wrote = true;
+            true
+        });
+        assert!(wrote);
     }
 
     #[test]

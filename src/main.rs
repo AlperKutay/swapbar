@@ -320,6 +320,12 @@ fn main() {
         .run(|cx: &mut App| {
             #[cfg(target_os = "windows")]
             win::keep_alive(cx);
+            cx.on_app_quit(|_| {
+                usage::flush_cache();
+                codex_usage::flush_cache();
+                async {}
+            })
+            .detach();
             let state = cx.new(|_| AppState::new());
             theme::apply(state.read(cx).prefs.theme);
             i18n::set(state.read(cx).prefs.language);
